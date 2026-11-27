@@ -1,0 +1,221 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// 单个本地保存的 Antigravity 账号档案（凭据通过 Windows DPAPI 单独加密落盘）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    pub note: String,
+    pub color: String,
+    /// 可选：本地手动设置的“预计重试时间”（ISO-8601 字符串，仅用于本地提醒，绝不联网探测）
+    pub retry_after: Option<String>,
+    /// 最近一次切入/保存凭据的时间
+    pub last_used_at: Option<String>,
+    /// 凭据快照是否已就绪
+    pub has_vault: bool,
+    /// 是否当前激活账号
+    pub is_active: bool,
+}
+
+/// 切号时间线日志（为 V2 分账号用量统计提前积累本地记录）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchLogEntry {
+    pub timestamp: String,
+    pub account_id: String,
+    pub account_name: String,
+}
+
+/// 模型单价配置（美元 / 1M tokens）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    #[serde(default)]
+    pub cache_write_per_million: f64,
+}
+
+/// 单次模型请求记录（从本地 conversations/*.db 只读解析）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCallRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub workspace: String,
+    pub timestamp: i64,
+    pub time_text: String,
+    #[serde(default)]
+    pub time_uncertain: bool,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub tps: Option<f64>,
+    pub ttft_sec: Option<f64>,
+}
+
+/// 按小时聚合数据
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HourlyBucket {
+    pub hour: u32,
+    pub label: String,
+    pub total_tokens: u64,
+    pub calls: u64,
+}
+
+/// 用量统计看板响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDashboard {
+    pub range_label: String,
+    pub total_cost_usd: f64,
+    pub total_calls: u64,
+    pub total_tokens: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub model_count: usize,
+    pub models: Vec<String>,
+    pub hourly: Vec<HourlyBucket>,
+    pub records: Vec<UsageCallRecord>,
+    pub last_updated: String,
+    pub scanned_db_count: usize,
+}
+
+/// 用户自定义的右键「打开方式」外部程序
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomOpenApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub args_template: String,
+}
+
+/// 探测到的可用外部程序（含内置与自定义）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedOpenApp {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub kind: String,
+    pub exe_path: String,
+    pub is_custom: bool,
+}
+
+/// 免 TUN 本地代理诊断结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyDiagnostic {
+    pub system_proxy_enabled: bool,
+    pub system_proxy_raw: Option<String>,
+    pub resolved_proxy_url: Option<String>,
+    pub host_port: Option<String>,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub status_code: String,
+}
+
+/// 本地 CDP 增强注入设置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancementConfig {
+    #[serde(default = "default_true")]
+    pub localize_zh: bool,
+    #[serde(default = "default_true")]
+    pub translate_thought_zh: bool,
+    #[serde(default = "default_true")]
+    pub show_metrics_bar: bool,
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    pub watchdog_idle_sec: u32,
+    pub watchdog_countdown_sec: u32,
+    pub watchdog_max_retries_per_task: u32,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub file_context_menu: bool,
+    #[serde(default)]
+    pub custom_open_apps: Vec<CustomOpenApp>,
+    /// 免 TUN 本地代理启动开关（默认关闭，按需开启）
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    /// 代理模式："auto"（自动跟随 Windows 系统代理）或 "manual"（手动指定地址）
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    /// 手动指定的本地代理地址（如 http://127.0.0.1:7897）
+    #[serde(default)]
+    pub proxy_url: String,
+    /// 启动时附加 --disable-quic，防止 UDP/QUIC 绕过本地 HTTP 代理
+    #[serde(default = "default_true")]
+    pub proxy_disable_quic: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_proxy_mode() -> String {
+    "auto".to_string()
+}
+
+impl Default for EnhancementConfig {
+    fn default() -> Self {
+        Self {
+            localize_zh: true,
+            translate_thought_zh: true,
+            show_metrics_bar: true,
+            watchdog_enabled: false,
+            watchdog_idle_sec: 120,
+            watchdog_countdown_sec: 5,
+            watchdog_max_retries_per_task: 2,
+            minimize_to_tray: true,
+            file_context_menu: true,
+            custom_open_apps: Vec::new(),
+            proxy_enabled: false,
+            proxy_mode: default_proxy_mode(),
+            proxy_url: String::new(),
+            proxy_disable_quic: true,
+        }
+    }
+}
+
+/// 系统状态与自救诊断信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatus {
+    pub agy_exe_path: Option<String>,
+    pub agy_version: String,
+    pub agy_running: bool,
+    pub agy_pid_count: usize,
+    pub cdp_connected: bool,
+    pub cdp_port: Option<u16>,
+    pub usage_last_updated: Option<String>,
+    pub last_watchdog_event: Option<String>,
+    pub active_account_name: Option<String>,
+}
+
+/// AgyToolkit 持久化总配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateData {
+    pub active_account_id: Option<String>,
+    pub accounts: Vec<AccountProfile>,
+    pub switch_logs: Vec<SwitchLogEntry>,
+    pub enhancement: EnhancementConfig,
+    pub model_prices: HashMap<String, ModelPrice>,
+    pub last_watchdog_event: Option<String>,
+}

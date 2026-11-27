@@ -1,0 +1,33 @@
+{
+  "name": "agy-toolkit",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AgyToolkit - Antigravity 纯本地零风控桌面增强工具箱（界面汉化、思考过程翻译、实时指标胶囊、文件右键菜单、本地用量统计、DPAPI 切号与可选防卡死守护）",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/echo6369/agy-toolkit.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.2.0",
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7"
+  }
+}
