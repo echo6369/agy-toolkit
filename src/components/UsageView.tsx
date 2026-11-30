@@ -1,8 +1,34 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, Settings2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { ModelPrice, UsageDashboard } from "../types";
+
+const AUTO_REFRESH_ENABLED_KEY = "agy_toolkit_usage_auto_refresh";
+const AUTO_REFRESH_INTERVAL_KEY = "agy_toolkit_usage_auto_refresh_sec";
+const REFRESH_INTERVALS = [10, 30, 60] as const;
+type RefreshIntervalSec = (typeof REFRESH_INTERVALS)[number];
+
+function readSavedAutoRefresh(): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTO_REFRESH_ENABLED_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // 忽略本地存储不可用场景
+  }
+  return true;
+}
+
+function readSavedIntervalSec(): RefreshIntervalSec {
+  try {
+    const raw = Number(window.localStorage.getItem(AUTO_REFRESH_INTERVAL_KEY));
+    if (raw === 10 || raw === 30 || raw === 60) return raw;
+  } catch {
+    // 忽略本地存储不可用场景
+  }
+  return 30;
+}
 
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -12,8 +38,10 @@ function formatTokens(n: number): string {
 
 export function UsageView({
   notify,
+  active = true,
 }: {
   notify: (msg: string, isError?: boolean) => void;
+  active?: boolean;
 }) {
   const { t } = useI18n();
   const [range, setRange] = useState("today");
@@ -22,22 +50,114 @@ export function UsageView({
   const [loading, setLoading] = useState(false);
   const [showPrices, setShowPrices] = useState(false);
   const [prices, setPrices] = useState<Record<string, ModelPrice>>({});
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(readSavedAutoRefresh);
+  const [refreshIntervalSec, setRefreshIntervalSec] = useState<RefreshIntervalSec>(
+    readSavedIntervalSec
+  );
 
-  const load = async (r = range, mf = modelFilter) => {
-    setLoading(true);
-    try {
-      const res = await api.getUsageDashboard(r, mf === "ALL" ? null : mf);
-      setData(res);
-    } catch (e) {
-      notify(t.usage.loadFailed(String(e)), true);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const prevActiveRef = useRef(active);
+  const notifyRef = useRef(notify);
+  const loadFailedRef = useRef(t.usage.loadFailed);
+
+  useEffect(() => {
+    notifyRef.current = notify;
+    loadFailedRef.current = t.usage.loadFailed;
+  }, [notify, t.usage.loadFailed]);
+
+  const load = useCallback(
+    async (
+      r = range,
+      mf = modelFilter,
+      options?: { silent?: boolean }
+    ) => {
+      const silent = options?.silent ?? false;
+      // 静默轮询时若已有请求在进行中则跳过，避免扫描任务堆积
+      if (silent && inFlightRef.current) return;
+
+      const seq = ++requestSeqRef.current;
+      inFlightRef.current = true;
+      if (!silent) setLoading(true);
+      try {
+        const res = await api.getUsageDashboard(r, mf === "ALL" ? null : mf);
+        if (seq === requestSeqRef.current) {
+          setData(res);
+        }
+      } catch (e) {
+        if (!silent && seq === requestSeqRef.current) {
+          notifyRef.current(loadFailedRef.current(String(e)), true);
+        }
+      } finally {
+        if (seq === requestSeqRef.current) {
+          inFlightRef.current = false;
+          if (!silent) setLoading(false);
+        }
+      }
+    },
+    [range, modelFilter]
+  );
 
   useEffect(() => {
     load(range, modelFilter);
-  }, [range, modelFilter]);
+  }, [load, range, modelFilter]);
+
+  // 持久化自动刷新偏好
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AUTO_REFRESH_ENABLED_KEY, String(autoRefresh));
+      window.localStorage.setItem(
+        AUTO_REFRESH_INTERVAL_KEY,
+        String(refreshIntervalSec)
+      );
+    } catch {
+      // 忽略本地存储不可用场景
+    }
+  }, [autoRefresh, refreshIntervalSec]);
+
+  // 仅在「用量统计」Tab 激活且窗口可见时按选定间隔静默轮询
+  useEffect(() => {
+    if (!autoRefresh || !active) return;
+
+    const triggerSilentRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void load(range, modelFilter, { silent: true });
+    };
+
+    const timer = window.setInterval(
+      triggerSilentRefresh,
+      refreshIntervalSec * 1000
+    );
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerSilentRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [autoRefresh, active, refreshIntervalSec, range, modelFilter, load]);
+
+  // 从其他 Tab 切回「用量统计」时，若开启自动刷新则立即静默同步一次
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!wasActive && active && autoRefresh) {
+      void load(range, modelFilter, { silent: true });
+    }
+  }, [active, autoRefresh, range, modelFilter, load]);
+
+  const handleToggleAutoRefresh = () => {
+    const next = !autoRefresh;
+    setAutoRefresh(next);
+    if (next) {
+      void load(range, modelFilter, { silent: true });
+    }
+  };
 
   const openPrices = async () => {
     try {
@@ -100,6 +220,36 @@ export function UsageView({
               </option>
             ))}
           </select>
+
+          <div
+            className={`auto-refresh-control ${autoRefresh ? "is-on" : ""}`}
+            title={t.usage.autoRefreshTitle}
+          >
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoRefresh}
+              className="auto-refresh-toggle"
+              onClick={handleToggleAutoRefresh}
+            >
+              <span className={`toggle-mini ${autoRefresh ? "is-on" : ""}`}>
+                <span className="toggle-mini-thumb" />
+              </span>
+              <span>{t.usage.autoRefresh}</span>
+            </button>
+            <div className="auto-refresh-intervals" role="group" aria-label={t.usage.autoRefresh}>
+              {REFRESH_INTERVALS.map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={`interval-btn ${refreshIntervalSec === sec ? "active" : ""}`}
+                  onClick={() => setRefreshIntervalSec(sec)}
+                >
+                  {t.usage.intervalSec(sec)}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <button className="btn" onClick={openPrices}>
             <Settings2 size={14} /> {t.usage.priceTable}

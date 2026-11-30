@@ -85,7 +85,10 @@ export interface ProxyDiagnostic {
   statusCode: "ok" | "unreachable" | "system_disabled" | "empty_manual" | "invalid_url" | string;
 }
 
+export type CodexReviewEntry = "auto" | "show" | "hide";
+
 export interface EnhancementConfig {
+  codexReviewEntry: CodexReviewEntry;
   localizeZh: boolean;
   translateThoughtZh: boolean;
   showMetricsBar: boolean;
@@ -95,6 +98,8 @@ export interface EnhancementConfig {
   watchdogMaxRetriesPerTask: number;
   minimizeToTray: boolean;
   fileContextMenu: boolean;
+  quickPhrasesEnabled: boolean;
+  quickPhrases: string[];
   customOpenApps: CustomOpenApp[];
   proxyEnabled: boolean;
   proxyMode: string;
@@ -130,6 +135,7 @@ export interface MonitoredSessionView {
   isStalled: boolean;
   alerted: boolean;
   lastProgressEpochMs: number;
+  ackedTimerResetSeq?: number;
 }
 
 export interface WatchdogMonitorSnapshot {
@@ -140,4 +146,92 @@ export interface WatchdogMonitorSnapshot {
   stalledBackground: MonitoredSessionView[];
 }
 
-export type TabKey = "usage" | "accounts" | "enhancements" | "status";
+export interface CodexDiagnostic {
+  code: string;
+  detail?: string | null;
+}
+
+export interface CodexConfigValues {
+  executionSandbox?: "workspace-write" | "danger-full-access";
+  executionNetworkAccess?: boolean;
+  defaultModel?: string;
+  apiBaseUrl?: string;
+  defaultExecutionEffort?: string;
+  defaultPlanEffort?: string;
+  defaultDiffEffort?: string;
+  defaultDiffMode?: string;
+  waitSeconds?: number;
+  maxHistoryEntries?: number;
+  enableHistoryLog?: boolean;
+  allowProjectPolicyOverrides?: boolean;
+  customInstructions?: string;
+  ignorePaths?: string[];
+}
+
+export interface CodexConfigSnapshot {
+  revision: string | null;
+  editable: boolean;
+  canReset: boolean;
+  values: CodexConfigValues;
+  diagnostics: CodexDiagnostic[];
+}
+
+export interface CodexReviewSettings {
+  configPath: string;
+  config: CodexConfigSnapshot;
+  plugin: {
+    path: string;
+    installed: boolean;
+    version: string | null;
+    diagnostic: CodexDiagnostic | null;
+  };
+}
+
+export type CodexConfigChange =
+  | { action: "save"; revision: string; changes: Record<string, string | number | string[] | boolean | null> }
+  | { action: "reset"; revision: string };
+
+export interface CodexConfigWrite {
+  config: CodexConfigSnapshot;
+  backupPath: string | null;
+}
+
+export type CodexCategory = "APPROVE" | "WARN" | "BLOCK" | "FAILED" | "CANCELLED" | "EXECUTED" | "OTHER";
+
+export interface CodexHistoryEntry {
+  timestamp: string;
+  jobId: string;
+  cwd: string;
+  category: CodexCategory;
+  kind: string | null;
+  mode: string | null;
+  threadId: string | null;
+  model: string | null;
+  findingsCount: number | null;
+  durationMs: number | null;
+  summary: string | null;
+  error: string | null;
+}
+
+export interface CodexHistorySnapshot {
+  entries: CodexHistoryEntry[];
+  projects: { key: string; path: string }[];
+  counts: Partial<Record<CodexCategory, number>>;
+  total: number;
+  matches: number;
+  invalidLines: number;
+  truncated: boolean;
+  projectsTruncated: boolean;
+}
+
+export interface CodexHealthReport {
+  ready: boolean;
+  binary: { path: string; source: string; version: string | null } | null;
+  handshakeMs: number | null;
+  defaultModel: string | null;
+  models: { id: string; efforts: string[] }[];
+  storage: { historyCount: number };
+  notes: string[];
+}
+
+export type TabKey = "usage" | "accounts" | "enhancements" | "codexReview" | "status";

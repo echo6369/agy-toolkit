@@ -299,7 +299,7 @@ pub fn launch_official_agy(cfg: &crate::models::EnhancementConfig) -> Result<Opt
 }
 
 #[cfg(windows)]
-mod win_cred {
+pub(crate) mod win_cred {
     use super::*;
     use std::ptr;
     use windows::core::{PCWSTR, PWSTR};

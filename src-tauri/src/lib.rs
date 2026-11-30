@@ -1,5 +1,6 @@
 mod accounts;
 mod cdp;
+mod codex_review;
 mod file_opener;
 mod models;
 mod proxy;
@@ -246,13 +247,21 @@ fn get_enhancement_config(state: State<ToolkitState>) -> Result<EnhancementConfi
 
 #[tauri::command]
 async fn save_enhancement_config(
+    app: tauri::AppHandle,
     state: State<'_, ToolkitState>,
     config: EnhancementConfig,
 ) -> Result<String, String> {
     {
         let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
-        data.enhancement = config.clone();
-        storage::save_state(&data)?;
+        let previous = std::mem::replace(&mut data.enhancement, config.clone());
+        if let Err(err) = storage::save_state(&data) {
+            data.enhancement = previous;
+            return Err(err);
+        }
+        if !config.watchdog_enabled {
+            watchdog_monitor::reset_global_monitor();
+        }
+        let _ = app.emit("enhancements:saved", &config);
     }
     let res = tauri::async_runtime::spawn_blocking(move || cdp::sync_inject_enhancements(&config))
         .await
@@ -465,23 +474,28 @@ pub fn run() {
                         let state = app.state::<ToolkitState>();
                         let cfg_opt = {
                             if let Ok(mut data) = state.data.lock() {
-                                data.enhancement.watchdog_enabled =
-                                    !data.enhancement.watchdog_enabled;
-                                let cfg = data.enhancement.clone();
-                                let _ = storage::save_state(&data);
-                                Some(cfg)
+                                let enabled = !data.enhancement.watchdog_enabled;
+                                data.enhancement.watchdog_enabled = enabled;
+                                if storage::save_state(&data).is_ok() {
+                                    if !enabled {
+                                        watchdog_monitor::reset_global_monitor();
+                                    }
+                                    if let Some(w) = app.get_webview_window("main") {
+                                        let _ = w.emit("tray:watchdog-toggled", enabled);
+                                    }
+                                    Some(data.enhancement.clone())
+                                } else {
+                                    data.enhancement.watchdog_enabled = !enabled;
+                                    None
+                                }
                             } else {
                                 None
                             }
                         };
                         if let Some(cfg) = cfg_opt {
-                            let enabled = cfg.watchdog_enabled;
                             std::thread::spawn(move || {
                                 let _ = cdp::sync_inject_enhancements(&cfg);
                             });
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.emit("tray:watchdog-toggled", enabled);
-                            }
                         }
                     }
                     "quit" => {
@@ -515,6 +529,7 @@ pub fn run() {
             std::thread::spawn(move || {
                 let mut notified_retry_keys: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
+                let mut last_seen_page_event: Option<String> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let state = app_handle.state::<ToolkitState>();
@@ -524,35 +539,50 @@ pub fn run() {
                         .ok()
                         .map(|d| (d.enhancement.clone(), d.accounts.clone()));
                     if let Some((cfg, accounts)) = snapshot {
-                        if cfg.localize_zh
-                            || cfg.translate_thought_zh
-                            || cfg.show_metrics_bar
-                            || cfg.watchdog_enabled
-                            || cfg.file_context_menu
-                        {
+                        if cfg.watchdog_enabled {
                             let (evt_opt, monitor_snap, new_alerts) =
                                 cdp::sync_inject_and_monitor(&cfg);
-                            if let Some(w) = app_handle.get_webview_window("main") {
-                                let _ = w.emit("watchdog:monitor-update", &monitor_snap);
-                            }
-                            let mut event_to_save = evt_opt;
-                            for alert in new_alerts {
-                                if event_to_save.is_none() {
-                                    event_to_save = Some(alert.message.clone());
+                            // CDP 同步期间可能已通过托盘或设置页关闭防卡死。
+                            if let Some(mut data) = state
+                                .data
+                                .lock()
+                                .ok()
+                                .filter(|d| d.enhancement.watchdog_enabled)
+                            {
+                                let window = app_handle.get_webview_window("main");
+                                if let Some(w) = &window {
+                                    let _ = w.emit("watchdog:monitor-update", &monitor_snap);
                                 }
-                                if let Some(w) = app_handle.get_webview_window("main") {
-                                    let _ = w.emit("watchdog:stall-alert", &alert);
+                                let mut event_to_save = evt_opt.filter(|evt| {
+                                    last_seen_page_event.as_deref() != Some(evt.as_str())
+                                });
+                                if let Some(evt) = &event_to_save {
+                                    last_seen_page_event = Some(evt.clone());
                                 }
-                                notify_windows_balloon("AgyToolkit 防卡死提醒", &alert.message);
-                            }
-                            if let Some(evt) = event_to_save {
-                                if let Ok(mut d) = state.data.lock() {
-                                    if d.last_watchdog_event.as_deref() != Some(evt.as_str()) {
-                                        d.last_watchdog_event = Some(evt);
-                                        let _ = storage::save_state(&d);
+                                for alert in new_alerts {
+                                    event_to_save.get_or_insert_with(|| alert.message.clone());
+                                    if let Some(w) = &window {
+                                        let _ = w.emit("watchdog:stall-alert", &alert);
+                                    }
+                                    notify_windows_balloon("AgyToolkit 防卡死提醒", &alert.message);
+                                }
+                                if let Some(evt) = event_to_save {
+                                    if data.last_watchdog_event.as_deref() != Some(evt.as_str()) {
+                                        data.last_watchdog_event = Some(evt);
+                                        let _ = storage::save_state(&data);
                                     }
                                 }
+                            } else {
+                                // 若本次 CDP 同步期间用户刚刚关闭防卡死，清理本次 poll 写入的快照，防止残留
+                                watchdog_monitor::reset_global_monitor();
                             }
+                        } else if cfg.localize_zh
+                            || cfg.translate_thought_zh
+                            || cfg.show_metrics_bar
+                            || cfg.file_context_menu
+                            || (cfg.quick_phrases_enabled && !cfg.quick_phrases.is_empty())
+                        {
+                            let _ = cdp::sync_inject_enhancements(&cfg);
                         }
 
                         let now = chrono::Utc::now();
@@ -639,7 +669,7 @@ pub fn run() {
                     .lock()
                     .ok()
                     .map(|d| d.enhancement.minimize_to_tray)
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if minimize {
                     api.prevent_close();
                     let _ = window.hide();
@@ -655,6 +685,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            codex_review::detect_codex_review_available,
+            codex_review::get_codex_review_settings,
+            codex_review::provider::fetch_codex_models,
+            codex_review::write_codex_review_settings,
+            codex_review::get_codex_review_history,
+            codex_review::run_codex_review_health,
             get_accounts,
             get_current_login_email,
             add_account,

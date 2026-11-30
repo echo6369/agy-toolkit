@@ -7,8 +7,10 @@ import type { SystemStatus, WatchdogMonitorSnapshot } from "../types";
 
 export function StatusView({
   notify,
+  watchdogEnabled,
 }: {
   notify: (msg: string, isError?: boolean) => void;
+  watchdogEnabled: boolean;
 }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -19,12 +21,18 @@ export function StatusView({
   const load = async () => {
     setLoading(true);
     try {
-      const [s, m] = await Promise.all([
-        api.getSystemStatus(),
-        api.getMonitoredSessions(),
-      ]);
-      setStatus(s);
-      setMonitor(m);
+      if (watchdogEnabled) {
+        const [s, m] = await Promise.all([
+          api.getSystemStatus(),
+          api.getMonitoredSessions(),
+        ]);
+        setStatus(s);
+        if (m.watchdogEnabled) {
+          setMonitor(m);
+        }
+      } else {
+        setStatus(await api.getSystemStatus());
+      }
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -34,14 +42,29 @@ export function StatusView({
 
   useEffect(() => {
     load();
-    let unlisten: (() => void) | undefined;
-    listen<WatchdogMonitorSnapshot>("watchdog:monitor-update", (ev) => {
-      setMonitor(ev.payload);
-    }).then((fn) => (unlisten = fn));
-    return () => {
-      unlisten?.();
-    };
   }, []);
+
+  useEffect(() => {
+    if (!watchdogEnabled) {
+      setMonitor(null);
+      return;
+    }
+    let active = true;
+    const listener = listen<WatchdogMonitorSnapshot>("watchdog:monitor-update", ({ payload }) => {
+      if (active) setMonitor(payload);
+    });
+    listener.then(() => api.getMonitoredSessions()).then((snapshot) => {
+      if (active && snapshot.watchdogEnabled) {
+        setMonitor((current) => current ?? snapshot);
+      }
+    }).catch((err) => {
+      if (active) notify(String(err), true);
+    });
+    return () => {
+      active = false;
+      void listener.then((unlisten) => unlisten(), () => {});
+    };
+  }, [watchdogEnabled]);
 
   const handleRestartAgy = async () => {
     setRestarting(true);
@@ -135,7 +158,7 @@ export function StatusView({
           </span>
         </div>
 
-        <div className="status-row">
+        {watchdogEnabled && <div className="status-row">
           <div>
             <div style={{ fontWeight: 600 }}>{t.status.lastWatchdogTitle}</div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
@@ -147,10 +170,10 @@ export function StatusView({
               ? (status.lastWatchdogEvent ?? t.status.noWatchdogEvent)
               : t.status.detecting}
           </span>
-        </div>
+        </div>}
       </div>
 
-      <div className="card" style={{ marginTop: 14 }}>
+      {watchdogEnabled && <div className="card" style={{ marginTop: 14 }}>
         <div
           style={{
             display: "flex",
@@ -267,7 +290,7 @@ export function StatusView({
             ))}
           </div>
         )}
-      </div>
+      </div>}
     </>
   );
 }

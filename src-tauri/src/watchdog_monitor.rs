@@ -10,6 +10,8 @@ const MAX_TOOL_PAUSE_SEC: u64 = 600;
 const IDLE_GRACE_TICKS: u8 = 2;
 /// 当 DB 仍残留 RUNNING 时，前台连续几次心跳均未检测到运行态即确认已结束并强制移出（约 6s）
 const FG_IDLE_VETO_TICKS: u8 = 2;
+/// 切入前台后前 4 秒内只对齐 DOM 基线，绝不因页面加载/汉化/思考翻译重置静默计时
+const FG_DOM_SETTLE_SEC: u64 = 4;
 
 /// 侧栏中检测到的运行中会话条目
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -31,15 +33,31 @@ pub struct PageWatchdogReport {
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
-    pub tool_running: bool,
+    pub tool_stop_visible: bool,
+    #[serde(default, alias = "toolRunning")]
+    pub tool_running_badge: bool,
     #[serde(default)]
     pub dom_sig: String,
     #[serde(default)]
+    pub dom_settling: bool,
+    #[serde(default)]
     pub local_paused: bool,
+    #[serde(default)]
+    pub timer_reset_seq: u64,
     #[serde(default)]
     pub last_event: String,
     #[serde(default)]
     pub sidebar_running: Vec<SidebarRunningItem>,
+}
+
+impl PageWatchdogReport {
+    fn is_tool_running(&self) -> bool {
+        self.tool_stop_visible || self.tool_running_badge
+    }
+
+    fn is_running(&self) -> bool {
+        self.running || self.is_tool_running()
+    }
 }
 
 /// 暴露给工具箱前端与页面注入脚本的单个被监控会话状态视图
@@ -61,6 +79,7 @@ pub struct MonitoredSessionView {
     pub is_stalled: bool,
     pub alerted: bool,
     pub last_progress_epoch_ms: i64,
+    pub acked_timer_reset_seq: u64,
 }
 
 /// 全会话后台防卡死监控快照
@@ -96,6 +115,7 @@ struct MonitoredSession {
     turn_payload_bytes: i64,
     last_signature: String,
     last_dom_sig: String,
+    fg_entered_at: Option<Instant>,
     last_progress_instant: Instant,
     last_progress_epoch_ms: i64,
     is_foreground: bool,
@@ -104,6 +124,8 @@ struct MonitoredSession {
     tool_running_since: Option<Instant>,
     stalled_alerted_turn: Option<i64>,
     missed_running_ticks: u8,
+    /// 前端通过取消倒计时/手动重置上报的递增序号，用于同步从 0 重新计时
+    last_timer_reset_seq: u64,
 }
 
 #[derive(Default)]
@@ -132,6 +154,11 @@ fn clean_title(raw: &str, fallback_cid: &str) -> String {
 impl WatchdogMonitor {
     pub fn snapshot(&self) -> WatchdogMonitorSnapshot {
         self.last_snapshot.clone()
+    }
+
+    /// 关闭防卡死时清空历史会话计时与内存快照，避免重新开启后闪现或沿用过期状态
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     /// 聚合本地数据库与所有 AGY 页面上报，按 (conversation_id, turn_user_idx) 独立推进计时器。
@@ -171,7 +198,7 @@ impl WatchdogMonitor {
             if !r.conv_id.is_empty() {
                 fg_open_ids.insert(r.conv_id.clone());
                 fg_reports.insert(r.conv_id.clone(), r);
-                if r.running {
+                if r.is_running() {
                     candidate_titles
                         .entry(r.conv_id.clone())
                         .and_modify(|t| {
@@ -228,7 +255,7 @@ impl WatchdogMonitor {
         let mut definitely_idle_ids: HashSet<String> = HashSet::new();
 
         for (cid, &rep) in &fg_reports {
-            if rep.running || rep.tool_running {
+            if rep.is_running() {
                 self.fg_idle_streaks.remove(cid);
                 self.confirmed_idle_sigs.remove(cid);
             } else {
@@ -253,7 +280,7 @@ impl WatchdogMonitor {
         let mut running_ids: HashMap<String, String> = HashMap::new();
         for (cid, hint_title) in candidate_titles {
             let fg_rep = fg_reports.get(&cid).copied();
-            let fg_says_running = fg_rep.map(|r| r.running).unwrap_or(false);
+            let fg_says_running = fg_rep.is_some_and(PageWatchdogReport::is_running);
 
             if fg_says_running {
                 self.confirmed_idle_sigs.remove(&cid);
@@ -308,9 +335,15 @@ impl WatchdogMonitor {
             };
 
             if let Some(sess) = self.sessions.get_mut(&cid) {
+                let was_fg = sess.is_foreground;
                 sess.missed_running_ticks = 0;
                 sess.is_foreground = is_fg;
                 sess.in_sidebar = in_sb;
+                if is_fg && !was_fg {
+                    sess.fg_entered_at = Some(now);
+                } else if !is_fg {
+                    sess.fg_entered_at = None;
+                }
                 if !best_title.is_empty() {
                     sess.title = best_title;
                 }
@@ -337,11 +370,26 @@ impl WatchdogMonitor {
                     }
                 }
 
-                // 前台页面针对该会话的 DOM 文本进展 & 命令执行态
+                // 前台页面针对该会话的 DOM 文本进展、命令执行态与手动取消/重置计时同步
                 if let Some(rep) = fg_rep {
+                    if rep.timer_reset_seq > sess.last_timer_reset_seq {
+                        // 用户主动取消本次重试或触发手动重置：后端同步从 0 开始重新计时
+                        sess.last_timer_reset_seq = rep.timer_reset_seq;
+                        sess.last_progress_instant = now;
+                        sess.last_progress_epoch_ms = now_epoch_ms;
+                        sess.stalled_alerted_turn = None;
+                    } else if rep.timer_reset_seq < sess.last_timer_reset_seq {
+                        // 页面重载或脚本热升级导致本地序号归零时仅对齐基准，绝不误清静默计时
+                        sess.last_timer_reset_seq = rep.timer_reset_seq;
+                    }
+                    let in_fg_settle = rep.dom_settling
+                        || sess
+                            .fg_entered_at
+                            .map(|t| now.saturating_duration_since(t) < Duration::from_secs(FG_DOM_SETTLE_SEC))
+                            .unwrap_or(false);
                     if !rep.dom_sig.is_empty() {
-                        if sess.last_dom_sig.is_empty() {
-                            // 刚切回前台时先对齐基线，不因切换页面本身误清静默计时！
+                        if sess.last_dom_sig.is_empty() || in_fg_settle {
+                            // 刚切回前台或 DOM 渲染/汉化/翻译稳定期内仅对齐基线，绝不误清静默计时！
                             sess.last_dom_sig = rep.dom_sig.clone();
                         } else if rep.dom_sig != sess.last_dom_sig {
                             sess.last_dom_sig = rep.dom_sig.clone();
@@ -350,8 +398,8 @@ impl WatchdogMonitor {
                             sess.stalled_alerted_turn = None;
                         }
                     }
-                    sess.tool_running = rep.tool_running;
-                    if rep.tool_running {
+                    sess.tool_running = rep.is_tool_running();
+                    if sess.tool_running {
                         let since = *sess.tool_running_since.get_or_insert(now);
                         if now.saturating_duration_since(since)
                             < Duration::from_secs(MAX_TOOL_PAUSE_SEC)
@@ -383,7 +431,7 @@ impl WatchdogMonitor {
                 let initial_dom_sig = fg_rep
                     .map(|r| r.dom_sig.clone())
                     .unwrap_or_default();
-                let tool_running = fg_rep.map(|r| r.tool_running).unwrap_or(false);
+                let tool_running = fg_rep.is_some_and(PageWatchdogReport::is_tool_running);
                 self.sessions.insert(
                     cid.clone(),
                     MonitoredSession {
@@ -394,6 +442,7 @@ impl WatchdogMonitor {
                         turn_payload_bytes,
                         last_signature,
                         last_dom_sig: initial_dom_sig,
+                        fg_entered_at: if is_fg { Some(now) } else { None },
                         last_progress_instant: now,
                         last_progress_epoch_ms: now_epoch_ms,
                         is_foreground: is_fg,
@@ -402,6 +451,7 @@ impl WatchdogMonitor {
                         tool_running_since: if tool_running { Some(now) } else { None },
                         stalled_alerted_turn: None,
                         missed_running_ticks: 0,
+                        last_timer_reset_seq: fg_rep.map(|r| r.timer_reset_seq).unwrap_or(0),
                     },
                 );
             }
@@ -493,6 +543,7 @@ impl WatchdogMonitor {
                 is_stalled,
                 alerted: sess.stalled_alerted_turn == Some(sess.turn_user_idx),
                 last_progress_epoch_ms: sess.last_progress_epoch_ms,
+                acked_timer_reset_seq: sess.last_timer_reset_seq,
             };
             if view.is_stalled && !view.is_foreground {
                 stalled_bg.push(view.clone());
@@ -558,6 +609,13 @@ pub fn get_latest_snapshot() -> WatchdogMonitorSnapshot {
         .unwrap_or_default()
 }
 
+/// 关闭防卡死时重置全局监控状态，清理过期会话计时与快照
+pub fn reset_global_monitor() {
+    if let Ok(mut guard) = global_monitor().lock() {
+        guard.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,7 +662,6 @@ mod tests {
             conv_id: "conv-a-11111111".into(),
             title: "前端重构任务".into(),
             running: true,
-            tool_running: false,
             dom_sig: "dom-a-1".into(),
             sidebar_running: vec![
                 SidebarRunningItem {
@@ -641,7 +698,6 @@ mod tests {
             conv_id: "conv-b-22222222".into(),
             title: "后端接口排查".into(),
             running: true,
-            tool_running: false,
             dom_sig: "dom-b-1".into(),
             sidebar_running: rep0[0].sidebar_running.clone(),
             ..Default::default()
@@ -842,12 +898,11 @@ mod tests {
         );
         assert_eq!(snap35.stalled_background.len(), 1);
 
-        // T=38s & T=41s: 用户切进 conv-stale，前台明确连续 2 次回报 running=false, tool_running=false
+        // T=38s & T=41s: 用户切进 conv-stale，前台连续 2 次未检测到生成或工具执行
         let rep_stale_fg_idle = vec![PageWatchdogReport {
             conv_id: "conv-stale-9999".into(),
             title: "已结束但残留的会话".into(),
             running: false,
-            tool_running: false,
             sidebar_running: vec![SidebarRunningItem {
                 conv_id: "conv-stale-9999".into(),
                 title: "已结束但残留的会话".into(),
@@ -924,5 +979,312 @@ mod tests {
                 .any(|s| s.conversation_id == "conv-stale-9999"),
             "发起新一轮后应自动恢复监控"
         );
+    }
+
+    #[test]
+    fn switching_back_during_dom_settle_does_not_reset_stalled_timer() {
+        let mut mon = WatchdogMonitor::default();
+        let mut cfg = EnhancementConfig::default();
+        cfg.watchdog_enabled = true;
+        cfg.watchdog_idle_sec = 120;
+        let t0 = Instant::now();
+
+        let db_running = vec![RunningConversationSummary {
+            conversation_id: "conv-stalled-c9ad".into(),
+            title: "电脑性能优化指南".into(),
+            project_id: "p1".into(),
+        }];
+
+        // T=0: 会话在后台
+        let rep_bg = vec![PageWatchdogReport {
+            conv_id: "conv-other-2ced".into(),
+            title: "其他窗口".into(),
+            running: true,
+            sidebar_running: vec![SidebarRunningItem {
+                conv_id: "conv-stalled-c9ad".into(),
+                title: "电脑性能优化指南".into(),
+            }],
+            ..Default::default()
+        }];
+        let _ = mon.poll_with_inputs(
+            t0,
+            1_000_000,
+            &cfg,
+            &db_running,
+            &rep_bg,
+            |cid| Some(mk_progress(cid, 12, 43340)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+
+        // T=121s: 切回 conv-stalled-c9ad，首帧 DOM 还在渲染中
+        let rep_fg_1 = vec![PageWatchdogReport {
+            conv_id: "conv-stalled-c9ad".into(),
+            title: "电脑性能优化指南".into(),
+            running: true,
+            dom_sig: "100:2:partial-loading".into(),
+            dom_settling: true,
+            ..Default::default()
+        }];
+        let (snap121, _) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(121),
+            1_121_000,
+            &cfg,
+            &db_running,
+            &rep_fg_1,
+            |cid| Some(mk_progress(cid, 12, 43340)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        let s121 = snap121
+            .sessions
+            .iter()
+            .find(|s| s.conversation_id == "conv-stalled-c9ad")
+            .unwrap();
+        assert_eq!(s121.idle_sec, 121);
+        assert!(s121.is_stalled);
+
+        // T=124s（切入前台后 3s，仍在稳定期内）：页面渲染/汉化/翻译完成导致 dom_sig 变化
+        let rep_fg_2 = vec![PageWatchdogReport {
+            conv_id: "conv-stalled-c9ad".into(),
+            title: "电脑性能优化指南".into(),
+            running: true,
+            dom_sig: "8500:40:full-rendered-localized".into(),
+            dom_settling: false,
+            ..Default::default()
+        }];
+        let (snap124, _) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(124),
+            1_124_000,
+            &cfg,
+            &db_running,
+            &rep_fg_2,
+            |cid| Some(mk_progress(cid, 12, 43340)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        let s124 = snap124
+            .sessions
+            .iter()
+            .find(|s| s.conversation_id == "conv-stalled-c9ad")
+            .unwrap();
+        assert_eq!(
+            s124.idle_sec, 124,
+            "切回卡死会话后稳定期内的 DOM 渲染/汉化变化绝不能把计时器清零"
+        );
+        assert!(s124.is_stalled);
+    }
+
+    #[test]
+    fn latest_done_step_does_not_mask_parallel_tool_activity() {
+        let mut cfg = EnhancementConfig::default();
+        cfg.watchdog_enabled = true;
+        cfg.watchdog_idle_sec = 120;
+        let t0 = Instant::now();
+        let cid = "conv-parallel-tools";
+        let mut progress = mk_progress(cid, 12, 43340);
+        progress.max_step_idx = 14;
+        progress.turn_step_count = 3;
+        progress.latest_step_status = 3; // Step 14 is DONE while step 13 is still running.
+        progress.turn_status_checksum = 14 * 8 + 15 * 3;
+
+        for (tool_stop_visible, tool_running_badge) in [(false, true), (true, false)] {
+            let mut mon = WatchdogMonitor::default();
+            let report = PageWatchdogReport {
+                conv_id: cid.into(),
+                tool_stop_visible,
+                tool_running_badge,
+                dom_sig: "stable-dom".into(),
+                ..Default::default()
+            };
+            for elapsed in [0, 125] {
+                let (snapshot, alerts) = mon.poll_with_inputs(
+                    t0 + Duration::from_secs(elapsed),
+                    1_000_000 + elapsed as i64 * 1000,
+                    &cfg,
+                    &[],
+                    std::slice::from_ref(&report),
+                    |_| Some(progress.clone()),
+                    |_| None,
+                    |_| DbConversationStatus::Running,
+                );
+                let [session] = snapshot.sessions.as_slice() else {
+                    panic!("the page's tool activity should keep the session monitored");
+                };
+                assert!(session.tool_running);
+                assert_eq!(session.idle_sec, 0);
+                assert!(!session.is_stalled);
+                assert!(alerts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn user_cancel_timer_reset_seq_restarts_backend_idle_from_zero() {
+        let mut mon = WatchdogMonitor::default();
+        let mut cfg = EnhancementConfig::default();
+        cfg.watchdog_enabled = true;
+        cfg.watchdog_idle_sec = 120;
+        let t0 = Instant::now();
+
+        let db_running = vec![RunningConversationSummary {
+            conversation_id: "conv-cancel-test".into(),
+            title: "取消重试计时验证".into(),
+            project_id: "p1".into(),
+        }];
+
+        let base_rep = PageWatchdogReport {
+            conv_id: "conv-cancel-test".into(),
+            title: "取消重试计时验证".into(),
+            running: true,
+            dom_sig: "stable-dom".into(),
+            timer_reset_seq: 0,
+            ..Default::default()
+        };
+
+        // T=0 -> T=125s：会话静默超时，进入 is_stalled
+        let _ = mon.poll_with_inputs(
+            t0,
+            1_000_000,
+            &cfg,
+            &db_running,
+            &[base_rep.clone()],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        let (snap125, alerts125) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(125),
+            1_125_000,
+            &cfg,
+            &db_running,
+            &[base_rep.clone()],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert_eq!(alerts125.len(), 1);
+        assert!(snap125.sessions[0].is_stalled);
+        assert_eq!(snap125.sessions[0].acked_timer_reset_seq, 0);
+
+        // T=126s：用户点击「取消本次重试」，前端上报 timer_reset_seq = 1
+        let mut cancel_rep = base_rep.clone();
+        cancel_rep.timer_reset_seq = 1;
+        let (snap126, alerts126) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(126),
+            1_126_000,
+            &cfg,
+            &db_running,
+            &[cancel_rep.clone()],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert!(alerts126.is_empty());
+        assert_eq!(snap126.sessions[0].idle_sec, 0, "取消后后端静默计时必须归零");
+        assert!(!snap126.sessions[0].is_stalled);
+        assert_eq!(snap126.sessions[0].acked_timer_reset_seq, 1);
+
+        // T=131s（过 5 秒）：必须仅累计到 5s，绝不会再次触发卡顿或重试！
+        let (snap131, alerts131) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(131),
+            1_131_000,
+            &cfg,
+            &db_running,
+            &[cancel_rep.clone()],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert!(alerts131.is_empty());
+        assert_eq!(snap131.sessions[0].idle_sec, 5);
+        assert!(!snap131.sessions[0].is_stalled);
+
+        // T=140s：若页面重载导致 timer_reset_seq 回落为 0，仅对齐基准，绝不误清计时
+        let (snap140, _) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(140),
+            1_140_000,
+            &cfg,
+            &db_running,
+            &[base_rep.clone()],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert_eq!(snap140.sessions[0].idle_sec, 14);
+        assert_eq!(snap140.sessions[0].acked_timer_reset_seq, 0);
+
+        // T=246s（自取消后再次满 120s）：应再次触发卡顿告警
+        let (snap246, alerts246) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(246),
+            1_246_000,
+            &cfg,
+            &db_running,
+            &[base_rep],
+            |cid| Some(mk_progress(cid, 5, 1024)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert_eq!(snap246.sessions[0].idle_sec, 120);
+        assert!(snap246.sessions[0].is_stalled);
+        assert_eq!(alerts246.len(), 1);
+    }
+
+    #[test]
+    fn reset_clears_stale_sessions_and_snapshot_when_disabled() {
+        let mut mon = WatchdogMonitor::default();
+        let cfg = EnhancementConfig {
+            watchdog_enabled: true,
+            watchdog_idle_sec: 60,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let db_running = vec![RunningConversationSummary {
+            conversation_id: "conv-reset".to_string(),
+            title: "Reset Test".to_string(),
+            project_id: String::new(),
+        }];
+        let rep = PageWatchdogReport {
+            conv_id: "conv-reset".to_string(),
+            title: "Reset Test".to_string(),
+            running: true,
+            ..Default::default()
+        };
+
+        let (snap0, _) = mon.poll_with_inputs(
+            t0,
+            1_000_000,
+            &cfg,
+            &db_running,
+            &[rep.clone()],
+            |cid| Some(mk_progress(cid, 1, 512)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert!(snap0.watchdog_enabled);
+        assert_eq!(snap0.sessions.len(), 1);
+
+        // 关闭防卡死后重置，快照应恢复空默认值
+        mon.reset();
+        let cleared = mon.snapshot();
+        assert!(!cleared.watchdog_enabled);
+        assert!(cleared.sessions.is_empty());
+        assert!(cleared.stalled_background.is_empty());
+
+        // 很久之后重新开启防卡死，旧会话应从 0s 重新计时而不是立刻超时
+        let (snap_restarted, alerts) = mon.poll_with_inputs(
+            t0 + Duration::from_secs(600),
+            1_600_000,
+            &cfg,
+            &db_running,
+            &[rep],
+            |cid| Some(mk_progress(cid, 1, 512)),
+            |_| None,
+            |_| DbConversationStatus::Running,
+        );
+        assert!(alerts.is_empty());
+        assert_eq!(snap_restarted.sessions.len(), 1);
+        assert_eq!(snap_restarted.sessions[0].idle_sec, 0);
+        assert!(!snap_restarted.sessions[0].is_stalled);
     }
 }

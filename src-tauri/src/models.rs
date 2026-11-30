@@ -133,9 +133,14 @@ pub struct ProxyDiagnostic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnhancementConfig {
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_codex_review_entry",
+        deserialize_with = "deserialize_codex_review_entry"
+    )]
+    pub codex_review_entry: String,
+    #[serde(default)]
     pub localize_zh: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub translate_thought_zh: bool,
     #[serde(default = "default_true")]
     pub show_metrics_bar: bool,
@@ -144,10 +149,14 @@ pub struct EnhancementConfig {
     pub watchdog_idle_sec: u32,
     pub watchdog_countdown_sec: u32,
     pub watchdog_max_retries_per_task: u32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub minimize_to_tray: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub file_context_menu: bool,
+    #[serde(default)]
+    pub quick_phrases_enabled: bool,
+    #[serde(default = "default_quick_phrases")]
+    pub quick_phrases: Vec<String>,
     #[serde(default)]
     pub custom_open_apps: Vec<CustomOpenApp>,
     /// 免 TUN 本地代理启动开关（默认关闭，按需开启）
@@ -168,27 +177,120 @@ fn default_true() -> bool {
     true
 }
 
+pub fn default_quick_phrases() -> Vec<String> {
+    [
+        "让 Codex 审核方案",
+        "让 Codex 审核当前改动",
+        "让 Codex 按方案执行",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 fn default_proxy_mode() -> String {
     "auto".to_string()
+}
+
+fn default_codex_review_entry() -> String {
+    "auto".to_string()
+}
+
+fn normalize_codex_review_entry(value: String) -> String {
+    match value.as_str() {
+        "auto" | "show" | "hide" => value,
+        _ => default_codex_review_entry(),
+    }
+}
+
+fn deserialize_codex_review_entry<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_codex_review_entry(value.unwrap_or_default()))
 }
 
 impl Default for EnhancementConfig {
     fn default() -> Self {
         Self {
-            localize_zh: true,
-            translate_thought_zh: true,
+            codex_review_entry: default_codex_review_entry(),
+            localize_zh: false,
+            translate_thought_zh: false,
             show_metrics_bar: true,
             watchdog_enabled: false,
             watchdog_idle_sec: 120,
             watchdog_countdown_sec: 5,
             watchdog_max_retries_per_task: 2,
-            minimize_to_tray: true,
-            file_context_menu: true,
+            minimize_to_tray: false,
+            file_context_menu: false,
+            quick_phrases_enabled: false,
+            quick_phrases: default_quick_phrases(),
             custom_open_apps: Vec::new(),
             proxy_enabled: false,
             proxy_mode: default_proxy_mode(),
             proxy_url: String::new(),
             proxy_disable_quic: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod enhancement_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_enable_only_metrics_bar_and_codex_quick_phrases() {
+        let cfg = EnhancementConfig::default();
+        assert!(cfg.show_metrics_bar);
+        assert!(!cfg.localize_zh);
+        assert!(!cfg.translate_thought_zh);
+        assert!(!cfg.watchdog_enabled);
+        assert!(!cfg.minimize_to_tray);
+        assert!(!cfg.file_context_menu);
+        assert!(!cfg.quick_phrases_enabled);
+        assert!(!cfg.proxy_enabled);
+        assert_eq!(
+            cfg.quick_phrases,
+            vec![
+                "让 Codex 审核方案",
+                "让 Codex 审核当前改动",
+                "让 Codex 按方案执行",
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_review_entry_defaults_to_auto_for_new_and_legacy_configs() {
+        assert_eq!(EnhancementConfig::default().codex_review_entry, "auto");
+        let legacy = json!({
+            "watchdogEnabled": true,
+            "watchdogIdleSec": 300,
+            "watchdogCountdownSec": 7,
+            "watchdogMaxRetriesPerTask": 3
+        });
+        let cfg: EnhancementConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(cfg.codex_review_entry, "auto");
+        assert!(cfg.watchdog_enabled);
+        assert_eq!(cfg.watchdog_idle_sec, 300);
+    }
+
+    #[test]
+    fn codex_review_entry_round_trips_valid_values_and_normalizes_invalid_values() {
+        let mut input = serde_json::to_value(EnhancementConfig::default()).unwrap();
+        for (value, expected) in [
+            (json!("auto"), "auto"),
+            (json!("show"), "show"),
+            (json!("hide"), "hide"),
+            (json!("unknown"), "auto"),
+            (json!(null), "auto"),
+        ] {
+            input["codexReviewEntry"] = value;
+            let cfg: EnhancementConfig = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(cfg).unwrap()["codexReviewEntry"],
+                expected
+            );
         }
     }
 }

@@ -4,6 +4,7 @@ import {
   FolderOpen,
   Gauge,
   Languages,
+  MessageSquareText,
   MousePointerClick,
   Network,
   PanelBottomClose,
@@ -21,6 +22,7 @@ import {
   useI18n,
 } from "../i18n";
 import type {
+  CodexReviewEntry,
   CustomOpenApp,
   DetectedOpenApp,
   EnhancementConfig,
@@ -80,8 +82,14 @@ function ToggleRow({
 
 export function EnhancementsView({
   notify,
+  savedConfig,
+  watchdogEnabled,
+  codexAvailable,
 }: {
   notify: (msg: string, isError?: boolean) => void;
+  savedConfig: EnhancementConfig | null;
+  watchdogEnabled: boolean | null;
+  codexAvailable: boolean | null;
 }) {
   const { locale, t } = useI18n();
   const [cfg, setCfg] = useState<EnhancementConfig | null>(null);
@@ -142,42 +150,48 @@ export function EnhancementsView({
   };
 
   useEffect(() => {
-    api
-      .getEnhancementConfig()
-      .then((c) => {
-        const normalized: EnhancementConfig = {
-          ...c,
-          fileContextMenu: c.fileContextMenu ?? true,
-          customOpenApps: Array.isArray(c.customOpenApps) ? c.customOpenApps : [],
-          proxyEnabled: c.proxyEnabled ?? false,
-          proxyMode: c.proxyMode || "auto",
-          proxyUrl: c.proxyUrl ?? "",
-          proxyDisableQuic: c.proxyDisableQuic ?? true,
-        };
-        setCfg(normalized);
-        setIdleSecInput(String(normalized.watchdogIdleSec));
-        setCountdownSecInput(String(normalized.watchdogCountdownSec));
-        setMaxRetriesInput(String(normalized.watchdogMaxRetriesPerTask));
-        inspectProxy(normalized.proxyMode, normalized.proxyUrl, false);
-      })
-      .catch((e) => notify(String(e), true));
+    if (!savedConfig || cfg) return;
+    const normalized: EnhancementConfig = {
+      ...savedConfig,
+      watchdogEnabled: watchdogEnabled ?? savedConfig.watchdogEnabled,
+      fileContextMenu: savedConfig.fileContextMenu ?? false,
+      quickPhrasesEnabled: savedConfig.quickPhrasesEnabled ?? false,
+      quickPhrases: savedConfig.quickPhrases ?? [],
+      customOpenApps: Array.isArray(savedConfig.customOpenApps) ? savedConfig.customOpenApps : [],
+      proxyEnabled: savedConfig.proxyEnabled ?? false,
+      proxyMode: savedConfig.proxyMode || "auto",
+      proxyUrl: savedConfig.proxyUrl ?? "",
+      proxyDisableQuic: savedConfig.proxyDisableQuic ?? true,
+    };
+    setCfg(normalized);
+    setIdleSecInput(String(normalized.watchdogIdleSec));
+    setCountdownSecInput(String(normalized.watchdogCountdownSec));
+    setMaxRetriesInput(String(normalized.watchdogMaxRetriesPerTask));
+    inspectProxy(normalized.proxyMode, normalized.proxyUrl, false);
     loadDetectedApps();
-  }, []);
+  }, [savedConfig, watchdogEnabled, cfg]);
+
+  useEffect(() => {
+    if (watchdogEnabled === null) return;
+    setCfg((current) => current && { ...current, watchdogEnabled });
+  }, [watchdogEnabled]);
 
   const handleSave = async (overrideCfg?: EnhancementConfig) => {
     const base = overrideCfg || cfg;
     if (!base) return;
-    const idleSec = overrideCfg
-      ? base.watchdogIdleSec
-      : clampInt(idleSecInput, 10, 3600, base.watchdogIdleSec || 120);
-    const countdownSec = overrideCfg
-      ? base.watchdogCountdownSec
-      : clampInt(countdownSecInput, 1, 60, base.watchdogCountdownSec || 5);
-    const maxRetries = overrideCfg
-      ? base.watchdogMaxRetriesPerTask
-      : clampInt(maxRetriesInput, 1, 20, base.watchdogMaxRetriesPerTask || 2);
+    const useWatchdogInputs = !overrideCfg && base.watchdogEnabled;
+    const idleSec = useWatchdogInputs
+      ? clampInt(idleSecInput, 10, 3600, base.watchdogIdleSec || 120)
+      : base.watchdogIdleSec;
+    const countdownSec = useWatchdogInputs
+      ? clampInt(countdownSecInput, 1, 60, base.watchdogCountdownSec || 5)
+      : base.watchdogCountdownSec;
+    const maxRetries = useWatchdogInputs
+      ? clampInt(maxRetriesInput, 1, 20, base.watchdogMaxRetriesPerTask || 2)
+      : base.watchdogMaxRetriesPerTask;
     const target: EnhancementConfig = {
       ...base,
+      quickPhrases: base.quickPhrases.map(s => s.trim()).filter(Boolean),
       watchdogIdleSec: idleSec,
       watchdogCountdownSec: countdownSec,
       watchdogMaxRetriesPerTask: maxRetries,
@@ -334,6 +348,23 @@ export function EnhancementsView({
         />
 
         <ToggleRow
+          icon={<MessageSquareText size={17} />}
+          title={t.enhancements.quickPhrases}
+          desc={t.enhancements.quickPhraseDesc}
+          checked={cfg.quickPhrasesEnabled}
+          stateOnLabel={t.enhancements.stateOn}
+          stateOffLabel={t.enhancements.stateOff}
+          onChange={(v) => setCfg({ ...cfg, quickPhrasesEnabled: v })}
+        />
+        {cfg.quickPhrasesEnabled && (
+          <label className="quick-phrase-settings">
+            <span className="page-desc">{t.enhancements.quickPhraseHint}</span>
+            <textarea className="textarea" rows={5} value={cfg.quickPhrases.join("\n")}
+              onChange={e => setCfg({ ...cfg, quickPhrases: e.target.value.split("\n") })} />
+          </label>
+        )}
+
+        <ToggleRow
           icon={<MousePointerClick size={17} />}
           title={t.enhancements.contextMenuTitle}
           desc={t.enhancements.contextMenuDesc}
@@ -368,8 +399,33 @@ export function EnhancementsView({
         />
       </div>
 
-      {/* 免 TUN 本地代理启动配置 */}
       <div className="card">
+        <div className="status-row">
+          <div>
+            <label htmlFor="codex-review-entry" style={{ fontWeight: 600 }}>
+              {t.enhancements.codexEntryTitle}
+            </label>
+            {codexAvailable !== null && (
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                {codexAvailable ? t.enhancements.codexDetected : t.enhancements.codexNotDetected}
+              </div>
+            )}
+          </div>
+          <select
+            id="codex-review-entry"
+            className="select"
+            value={cfg.codexReviewEntry}
+            onChange={(e) => setCfg({ ...cfg, codexReviewEntry: e.target.value as CodexReviewEntry })}
+          >
+            <option value="auto">{t.enhancements.codexEntryAuto}</option>
+            <option value="show">{t.enhancements.codexEntryShow}</option>
+            <option value="hide">{t.enhancements.codexEntryHide}</option>
+          </select>
+        </div>
+      </div>
+
+      {/* 免 TUN 本地代理启动配置 */}
+      {cfg.proxyEnabled && <div className="card">
         <div
           style={{
             display: "flex",
@@ -546,10 +602,10 @@ export function EnhancementsView({
         <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 8 }}>
           {t.enhancements.proxyHint}
         </div>
-      </div>
+      </div>}
 
       {/* 右键「打开方式」程序管理 */}
-      <div className="card">
+      {cfg.fileContextMenu && <div className="card">
         <div
           style={{
             display: "flex",
@@ -672,10 +728,10 @@ export function EnhancementsView({
             <Plus size={14} /> {t.enhancements.addAppBtn}
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* 防卡死参数微调 */}
-      <div className="card">
+      {cfg.watchdogEnabled && <div className="card">
         <div style={{ fontWeight: 600, marginBottom: 12 }}>
           {t.enhancements.watchdogParamsTitle}
         </div>
@@ -805,7 +861,7 @@ export function EnhancementsView({
             </div>
           </div>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

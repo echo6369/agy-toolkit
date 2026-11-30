@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountProfile,
+  CodexCategory,
+  CodexConfigChange,
+  CodexConfigWrite,
+  CodexHealthReport,
+  CodexHistorySnapshot,
+  CodexReviewSettings,
   DetectedOpenApp,
   EnhancementConfig,
   ModelPrice,
@@ -47,6 +53,17 @@ export const api = {
 
   getMonitoredSessions: () =>
     invoke<WatchdogMonitorSnapshot>("get_monitored_sessions"),
+  detectCodexReviewAvailable: () => invoke<boolean>("detect_codex_review_available"),
+  fetchCodexModels: (baseUrl: string, apiKey: string) =>
+    invoke<string[]>("fetch_codex_models", { baseUrl, apiKey }),
+  getCodexReviewSettings: () =>
+    invoke<CodexReviewSettings>("get_codex_review_settings"),
+  writeCodexReviewSettings: (change: CodexConfigChange) =>
+    invoke<CodexConfigWrite>("write_codex_review_settings", { change }),
+  getCodexReviewHistory: (project: string | null, category: CodexCategory | null) =>
+    invoke<CodexHistorySnapshot>("get_codex_review_history", { project, category }),
+  runCodexReviewHealth: () =>
+    invoke<CodexHealthReport>("run_codex_review_health"),
   getSystemStatus: () => invoke<SystemStatus>("get_system_status"),
   restartCurrentAgy: () => invoke<string>("restart_current_agy"),
 };

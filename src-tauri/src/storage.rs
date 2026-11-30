@@ -1,4 +1,4 @@
-use crate::models::{AppStateData, EnhancementConfig, ModelPrice};
+use crate::models::{default_quick_phrases, AppStateData, EnhancementConfig, ModelPrice};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -149,11 +149,38 @@ pub fn migrate_legacy_builtin_prices(prices: &mut HashMap<String, ModelPrice>) -
     changed
 }
 
+/// 仅当本地快捷语仍停留在旧内置 7 条默认值时无感迁移为新版 3 条，保留用户手动修改内容
+pub fn migrate_legacy_builtin_quick_phrases(phrases: &mut Vec<String>) -> bool {
+    const LEGACY_DEFAULT_QUICK_PHRASES: &[&str] = &[
+        "必须继续",
+        "按你的方案执行",
+        "先给我方案",
+        "检查并修复问题",
+        "总结本次改动",
+        "让 Codex 审核当前改动",
+        "让 Codex 按方案执行",
+    ];
+    if phrases.len() == LEGACY_DEFAULT_QUICK_PHRASES.len()
+        && phrases
+            .iter()
+            .zip(LEGACY_DEFAULT_QUICK_PHRASES.iter())
+            .all(|(cur, old)| cur == old)
+    {
+        *phrases = default_quick_phrases();
+        return true;
+    }
+    false
+}
+
 pub fn load_state() -> AppStateData {
     let path = state_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut parsed) = serde_json::from_str::<AppStateData>(&raw) {
-            if migrate_legacy_builtin_prices(&mut parsed.model_prices) {
+            let mut changed = migrate_legacy_builtin_prices(&mut parsed.model_prices);
+            if migrate_legacy_builtin_quick_phrases(&mut parsed.enhancement.quick_phrases) {
+                changed = true;
+            }
+            if changed {
                 let _ = save_state(&parsed);
             }
             return parsed;
@@ -216,5 +243,34 @@ mod tests {
         assert!(approx_eq(base.input_per_million, 4.20));
         assert!(approx_eq(base.output_per_million, 18.00));
         assert!(approx_eq(base.cache_read_per_million, 0.22));
+    }
+
+    #[test]
+    fn migrate_updates_only_legacy_builtin_quick_phrases() {
+        let mut legacy: Vec<String> = [
+            "必须继续",
+            "按你的方案执行",
+            "先给我方案",
+            "检查并修复问题",
+            "总结本次改动",
+            "让 Codex 审核当前改动",
+            "让 Codex 按方案执行",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(migrate_legacy_builtin_quick_phrases(&mut legacy));
+        assert_eq!(
+            legacy,
+            vec![
+                "让 Codex 审核方案",
+                "让 Codex 审核当前改动",
+                "让 Codex 按方案执行",
+            ]
+        );
+
+        let mut custom = vec!["只留我自己的快捷语".to_string()];
+        assert!(!migrate_legacy_builtin_quick_phrases(&mut custom));
+        assert_eq!(custom, vec!["只留我自己的快捷语"]);
     }
 }

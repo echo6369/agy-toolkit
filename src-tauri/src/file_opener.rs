@@ -1035,17 +1035,28 @@ mod tests {
 
     #[test]
     fn test_resolve_file_uri_and_line_and_unc_block() {
-        let (p, line) = resolve_local_path(
-            "file:///d%3A/PycharmProjects/Other/agy-toolkit/README.md#L12-L20",
-            None,
-        )
-        .expect("should resolve file:// URI with line range");
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri should have repo root parent");
+        let readme_path = repo_root.join("README.md");
+        let normalized_readme = readme_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replacen(":/", "%3A/", 1);
+        let readme_uri = format!(
+            "file:///{}#L12-L20",
+            normalized_readme.trim_start_matches('/')
+        );
+
+        let (p, line) = resolve_local_path(&readme_uri, None)
+            .expect("should resolve file:// URI with line range");
         assert!(p.ends_with("README.md"));
         assert_eq!(line, Some(12));
 
+        let repo_root_str = repo_root.to_string_lossy();
         let (p2, line2) = resolve_local_path(
             "src-tauri/src/file_opener.rs:42:3",
-            Some(r"d:\PycharmProjects\Other\agy-toolkit"),
+            Some(repo_root_str.as_ref()),
         )
         .expect("should resolve relative path with workspace hint");
         assert!(p2.ends_with("file_opener.rs"));

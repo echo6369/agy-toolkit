@@ -18,6 +18,7 @@ use tungstenite::{connect, Message};
 /// 内置 4,557 条 Antigravity 宿主完整中文词典（覆盖设置页、侧边栏、弹窗、按钮等）
 const ZH_CN_DICT_JSON: &str = include_str!("zh_cn_dict.json");
 /// 注入到 Antigravity 页面的文件右键「打开方式 / 资源管理器」菜单模块
+const QUICK_PHRASES_JS: &str = include_str!("quick_phrases.js");
 const FILE_CONTEXT_MENU_JS: &str = include_str!("file_context_menu.js");
 
 #[derive(Debug, Deserialize)]
@@ -150,12 +151,13 @@ fn build_unified_inject_js(
     format!(
         r#"(() => {{
   const CFG = {cfg_json};
+  ({QUICK_PHRASES_JS})(CFG.quickPhrasesEnabled ? CFG.quickPhrases : [], CFG.localizeZh || navigator.language.startsWith("zh"));
   const METRICS = {metrics_json};
   const TURN_PROGRESS = {turn_progress_json};
   const MONITOR = {monitor_json};
-  const KEY = '__agyToolkitInjectV13';
+  const KEY = '__agyToolkitInjectV16';
   const OWNER_KEY = '__AGY_WATCHDOG_OWNER__';
-  const WATCHDOG_VER = 'v13';
+  const WATCHDOG_VER = 'v16';
   const INSTANCE_ID = WATCHDOG_VER + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
 
   // 统一接管协议：工具箱接管页面时主动销毁独立版 watchdog.js 及任意其他版本工具箱实例，杜绝双守护/双胶囊
@@ -210,6 +212,7 @@ fn build_unified_inject_js(
     noticeText: '',
     noticeUntil: 0,
     lastEvent: '',
+    lastVerifyFailReason: '',
     appliedDictVer: window.__agyToolkitZhDictVer || '',
     destroyed: false,
   }};
@@ -233,6 +236,10 @@ fn build_unified_inject_js(
         taskRetryCount: 0,
         circuitBroken: false,
         turnProgress: null,
+        timerResetSeq: 0,
+        retryBtnCooldownUntil: 0,
+        expectAutoTurnUntil: 0,
+        expectAutoTurnFromIdx: -1,
       }};
     }}
     return state.convStates[key];
@@ -240,6 +247,33 @@ fn build_unified_inject_js(
 
   function getCurConvState() {{
     return getOrCreateConvState(getCurrentConvId());
+  }}
+
+  // 重置会话静默计时并递增同步序号，确保后端全会话监控同步从 0 重新计时，防止下一次心跳覆写回旧超时值
+  function resetConvIdleTimer(cs, withRetryBtnCooldown) {{
+    if (!cs) return;
+    const now = Date.now();
+    cs.lastChangeAt = now;
+    cs.timerResetSeq = (cs.timerResetSeq || 0) + 1;
+    if (withRetryBtnCooldown) {{
+      const sec = Math.max(10, Number(state.cfg.watchdogIdleSec) || 120);
+      cs.retryBtnCooldownUntil = now + sec * 1000;
+    }}
+  }}
+
+  // 统一处理后端轮次推进：防卡死自身发送「继续」引发的新轮次保留重试次数与熔断状态；仅用户主动新轮次清零
+  function handleBackendTurnAdvance(cs, nextTurn) {{
+    const now = Date.now();
+    const isExpectedAutoContinue =
+      (cs.expectAutoTurnUntil || 0) > now &&
+      (cs.expectAutoTurnFromIdx < 0 || nextTurn > cs.expectAutoTurnFromIdx);
+    cs.lastBackendTurnIdx = nextTurn;
+    cs.expectAutoTurnUntil = 0;
+    cs.expectAutoTurnFromIdx = -1;
+    if (!isExpectedAutoContinue) {{
+      cs.taskRetryCount = 0;
+      cs.circuitBroken = false;
+    }}
   }}
 
   function getCurrentConvTitle(cid) {{
@@ -265,16 +299,18 @@ fn build_unified_inject_js(
     if (!cs.lastBackendSig) {{
       cs.lastBackendTurnIdx = nextTurn;
       cs.lastBackendSig = nextProgress.signature;
+      if ((cs.expectAutoTurnUntil || 0) > Date.now() && nextTurn > (cs.expectAutoTurnFromIdx ?? -1)) {{
+        cs.expectAutoTurnUntil = 0;
+        cs.expectAutoTurnFromIdx = -1;
+      }}
       return false;
     }}
     if (nextTurn !== cs.lastBackendTurnIdx) {{
-      // 新轮次启动：重置该会话静默计时与熔断计数
-      cs.lastBackendTurnIdx = nextTurn;
+      // 轮次推进：若是防卡死发送「继续」引起则保留重试次数，若是用户新任务则清零重试与熔断状态
+      handleBackendTurnAdvance(cs, nextTurn);
       cs.lastBackendSig = nextProgress.signature;
       cs.lastBackendProgressAt = Date.now();
       cs.lastChangeAt = Date.now();
-      cs.taskRetryCount = 0;
-      cs.circuitBroken = false;
       if (state.countdownMode === 'stall' && (state.countdownTimer || state.countdownLeft > 0)) {{
         cancelCountdown(false);
       }}
@@ -304,18 +340,26 @@ fn build_unified_inject_js(
       const cs = getOrCreateConvState(s.conversationId);
       const prevTurn = cs.lastBackendTurnIdx;
       const prevSig = cs.lastBackendSig;
-      if (typeof s.turnUserIdx === 'number') cs.lastBackendTurnIdx = s.turnUserIdx;
+      if (typeof s.turnUserIdx === 'number') {{
+        if (prevTurn !== -1 && s.turnUserIdx !== prevTurn) {{
+          handleBackendTurnAdvance(cs, s.turnUserIdx);
+          cs.lastBackendProgressAt = now;
+        }} else {{
+          cs.lastBackendTurnIdx = s.turnUserIdx;
+        }}
+      }}
       if (typeof s.signature === 'string' && s.signature) cs.lastBackendSig = s.signature;
       if (typeof s.idleSec === 'number' && Number.isFinite(s.idleSec)) {{
         const backendLastAt = now - Math.max(0, s.idleSec) * 1000;
-        // 与后端权威计时对齐（防止页面切换重置或偏差）
-        cs.lastChangeAt = backendLastAt;
+        // 正在倒计时/恢复期间，或前端本地取消重置尚未被后端确认前，绝不用旧快照覆写本地计时基线
+        const isCurrentBusy = s.conversationId === curConvId && (state.recovering || Boolean(state.countdownTimer));
+        const hasPendingLocalReset = (cs.timerResetSeq || 0) > (typeof s.ackedTimerResetSeq === 'number' ? s.ackedTimerResetSeq : 0);
+        if (!isCurrentBusy && !hasPendingLocalReset) {{
+          // 与后端权威计时对齐（防止页面切换重置或偏差）
+          cs.lastChangeAt = backendLastAt;
+        }}
       }}
-      if (prevTurn !== -1 && typeof s.turnUserIdx === 'number' && s.turnUserIdx !== prevTurn) {{
-        cs.taskRetryCount = 0;
-        cs.circuitBroken = false;
-        cs.lastBackendProgressAt = now;
-      }} else if (prevSig && s.signature && s.signature !== prevSig) {{
+      if (prevSig && s.signature && s.signature !== prevSig) {{
         cs.lastBackendProgressAt = now;
         if (s.conversationId === curConvId && state.countdownMode === 'stall' && (state.countdownTimer || state.countdownLeft > 0)) {{
           cancelCountdown(false);
@@ -367,32 +411,43 @@ fn build_unified_inject_js(
   }}
 
   function verifyRecoveryTarget(target, expectedToken) {{
-    if (!canExecuteRecovery(expectedToken)) return false;
-    if (!target || typeof target.convId !== 'string' || !target.convId) return false;
+    const fail = (reason) => {{
+      state.lastVerifyFailReason = reason;
+      return false;
+    }};
+    if (!canExecuteRecovery(expectedToken)) return fail('cannot_execute');
+    if (!target || typeof target.convId !== 'string' || !target.convId) return fail('invalid_target');
     const curConvId = getCurrentConvId();
-    if (!curConvId || curConvId !== target.convId) return false;
+    if (!curConvId || curConvId !== target.convId) return fail('conv_switched');
     const cs = state.convStates[target.convId];
+    const isPostStopSend = target.mode === 'send';
     if (cs) {{
-      if (typeof target.turnUserIdx === 'number' && target.turnUserIdx >= 0 && cs.lastBackendTurnIdx >= 0 && cs.lastBackendTurnIdx !== target.turnUserIdx) {{
-        return false;
+      if (typeof target.turnUserIdx === 'number' && target.turnUserIdx >= 0 && cs.lastBackendTurnIdx >= 0) {{
+        if (isPostStopSend) {{
+          // 已点击停止后仅拦截“用户已发起更新轮次”，绝不因停止本身触发的同轮 DB 取消态变化而中止发送「继续」
+          if (cs.lastBackendTurnIdx > target.turnUserIdx) return fail('newer_turn_started');
+        }} else if (cs.lastBackendTurnIdx !== target.turnUserIdx) {{
+          return fail('turn_changed');
+        }}
       }}
-      if (target.expectedSig && cs.lastBackendSig && cs.lastBackendSig !== target.expectedSig) {{
-        return false;
+      if (!isPostStopSend && target.expectedSig && cs.lastBackendSig && cs.lastBackendSig !== target.expectedSig) {{
+        return fail('cs_sig_changed');
       }}
     }}
-    if (state.monitor && Array.isArray(state.monitor.sessions)) {{
+    if (!isPostStopSend && state.monitor && Array.isArray(state.monitor.sessions)) {{
       const ms = state.monitor.sessions.find(s => s && s.conversationId === target.convId);
       if (ms) {{
-        if (ms.isForeground === false) return false;
+        // 不再依赖滞后 3s 的 ms.isForeground（前台页面自身的 curConvId === target.convId 才是实时权威）
         if (typeof target.turnUserIdx === 'number' && target.turnUserIdx >= 0 && typeof ms.turnUserIdx === 'number' && ms.turnUserIdx >= 0 && ms.turnUserIdx !== target.turnUserIdx) {{
-          return false;
+          return fail('monitor_turn_changed');
         }}
         if (target.expectedSig && ms.signature && ms.signature !== target.expectedSig) {{
-          return false;
+          return fail('monitor_sig_changed');
         }}
       }}
     }}
-    if (target.mode === 'stall' && !getCancelBtn()) return false;
+    if (target.mode === 'stall' && !getCancelBtn()) return fail('no_cancel_btn');
+    state.lastVerifyFailReason = '';
     return true;
   }}
 
@@ -788,7 +843,7 @@ fn build_unified_inject_js(
   }}
 
   // ===== 2. 原生质感底栏微组件样式表（全整合至底部模型选择器右侧，零右上角浮窗遮挡） =====
-  const STYLE_ID = 'agy-toolkit-v13-css';
+  const STYLE_ID = 'agy-toolkit-v15-css';
   const DOCK_ID = 'agy-toolkit-footer-dock';
   const POPOVER_ID = 'agy-toolkit-popover';
   const SIDEBAR_ALERT_ID = 'agy-toolkit-sidebar-alert';
@@ -1381,7 +1436,14 @@ fn build_unified_inject_js(
   // 严格限定在主聊天区内（且排除底栏输入框卡片与自身 dock/菜单）检测命令运行态，绝不误命中左侧栏 Stop execution 按钮
   function isInsideComposerOrDock(el) {{
     if (!el || !el.closest) return false;
-    return !!el.closest('.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast');
+    return !!el.closest('.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay');
+  }}
+  // 排除所有非正文动态 UI 节点（时间戳、耗时计数器、思考翻译层、悬停按钮、导航条、样式/图标），防止无意义 DOM 抖动清零静默计时
+  function isNonContentUiNode(el) {{
+    if (!el || !el.closest) return true;
+    return !!el.closest(
+      '.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay, [data-testid="tool-group-elapsed"], [data-testid="worked-for-collapsible"], [data-testid="thinking-collapsible-trigger"], [data-testid="user-message-actions"], [data-testid="cascade-system-message-toolbar"], [data-testid="conversation-navigator"], [data-testid="load-older-messages-button"], [data-testid="revert-button"], style, script, noscript, template, svg, button'
+    );
   }}
   // 采集左侧栏所有正在运行的会话（convId + 标题），供工具箱后台按会话独立计时
   // 严格限制在“单个会话条目边界”内匹配链接，绝不跨越到包含多个会话的列表容器造成张冠李戴
@@ -1438,28 +1500,51 @@ fn build_unified_inject_js(
     }}
     return out;
   }}
-  function isToolRunning() {{
+  function getNodeRawOriginalText(el) {{
+    if (!el) return '';
+    if (el.childNodes && el.childNodes.length === 1 && el.childNodes[0].nodeType === 3) {{
+      const tn = el.childNodes[0];
+      if (origTextMap.has(tn)) return (origTextMap.get(tn) || '').trim();
+    }}
+    return (el.textContent || '').trim();
+  }}
+  function getToolActivity() {{
     const main = getMainContainer();
-    if (!main) return false;
+    if (!main) return {{ toolStopVisible: false, toolRunningBadge: false }};
     const mr = main.getBoundingClientRect();
-    const stopInMain = Array.from(main.querySelectorAll('button[aria-label="Stop execution"]')).some(b => {{
-      if (b.offsetParent === null || isInsideComposerOrDock(b)) return false;
+    const toolStopVisible = Array.from(main.querySelectorAll('button[aria-label="Stop execution"]')).some(b => {{
+      if (b.offsetParent === null || isInsideComposerOrDock(b) || getComputedStyle(b).visibility !== 'visible') return false;
       const r = b.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && r.left >= mr.left - 4;
     }});
-    if (stopInMain) return true;
-    // 检查主聊天消息区底部是否出现独立的命令运行中徽标（Running / 运行中）
-    const spans = main.querySelectorAll('span, div');
-    for (let i = spans.length - 1; i >= Math.max(0, spans.length - 200); i--) {{
-      const el = spans[i];
+    // 步骤序号无法对应到具体徽标。检查当前轮的所有工具卡片，避免遗漏较早启动的并行工具。
+    const responses = main.querySelectorAll('[data-testid="agent-response"]');
+    const turns = responses.length ? responses : main.querySelectorAll('[data-testid="turn-cards-container"]');
+    const turn = turns.length ? turns[turns.length - 1] : main;
+    const cards = '[data-testid="tool-group-collapsible"], [data-testid="turn-cards-container"]';
+    const spans = turn.querySelectorAll(`:is(${{cards}}) :is(span, div)`);
+    const candidates = spans.length ? spans : Array.from(turn.querySelectorAll('span, div')).slice(-120);
+    for (const el of candidates) {{
       if (el.children.length > 0 || el.offsetParent === null || isInsideComposerOrDock(el)) continue;
-      const t = (el.textContent || '').trim();
-      if (t === 'Running' || t === '运行中') {{
+      const orig = getNodeRawOriginalText(el);
+      const cur = (el.textContent || '').trim();
+      const isRealRunningBadge =
+        orig === 'Running' ||
+        cur === 'Running' ||
+        cur === '运行中' ||
+        (cur === '正在运行' && orig !== 'Working' && orig !== 'Working...' && !!el.closest('[data-testid="tool-group-collapsible"]'));
+      if (isRealRunningBadge && getComputedStyle(el).visibility === 'visible') {{
         const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.left >= mr.left - 4) return true;
+        if (r.width > 0 && r.height > 0 && r.left >= mr.left - 4) {{
+          return {{ toolStopVisible, toolRunningBadge: true }};
+        }}
       }}
     }}
-    return false;
+    return {{ toolStopVisible, toolRunningBadge: false }};
+  }}
+  function isToolRunning() {{
+    const {{ toolStopVisible, toolRunningBadge }} = getToolActivity();
+    return toolStopVisible || toolRunningBadge;
   }}
   function findRetryBtn() {{
     const btns = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null && !b.disabled && !isInsideComposerOrDock(b));
@@ -1471,28 +1556,41 @@ fn build_unified_inject_js(
     }}
     return null;
   }}
-  // 严格排除底栏输入框（.surface-composer-card）和自身 dock，避免自身秒数跳动或草稿文字清零静默计时器！
+  // 聚焦当前最后一轮的真实正文，彻底排除时间戳（刚刚/1m ago）、耗时组件、思考翻译层与悬停控件，避免非进展 DOM 抖动误清静默计时
   function getChatSig() {{
     const main = getMainContainer();
     if (!main) return '';
-    const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+    // 优先只扫描当前最后一轮（最后一个用户消息之后或最后一个智能体回复节点），避免滚动/加载/折叠历史消息影响当前轮计时
+    const roots = [];
+    const responses = main.querySelectorAll('[data-testid="agent-response"]');
+    if (responses.length > 0) {{
+      roots.push(responses[responses.length - 1]);
+    }} else {{
+      roots.push(main);
+    }}
     const chunks = [];
     let textLen = 0;
-    let node;
-    while ((node = walker.nextNode())) {{
-      const p = node.parentElement;
-      if (!p || isInsideComposerOrDock(p)) continue;
-      const raw = (node.nodeValue || '').trim();
-      if (!raw) continue;
-      const cleaned = raw
-        .replace(/\b\d+[smhd]\s+ago\b/gi, '')
-        .replace(/\b(?:Worked|Thought|Thinking|Working|Running)\s+for\s+(?:\d+[hms]\s*)+/gi, '')
-        .replace(/(?:已思考|思考了|已工作|运行了)\s*(?:\d+\s*[时分秒hms]\s*)+/gi, '')
-        .replace(/^(?:\d+[hms]\s*)+$/i, '')
-        .trim();
-      if (!cleaned) continue;
-      textLen += cleaned.length;
-      chunks.push(cleaned);
+    for (const root of roots) {{
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {{
+        const p = node.parentElement;
+        if (!p || isNonContentUiNode(p)) continue;
+        const raw = (node.nodeValue || '').trim();
+        if (!raw) continue;
+        const cleaned = raw
+          .replace(/^(?:刚刚|just\s+now)$/i, '')
+          .replace(/<?\b\d+\s*(?:[smhd]|secs?|seconds?|mins?|minutes?|hrs?|hours?)\s+ago\b/gi, '')
+          .replace(/\d+\s*(?:秒|分钟|小时|天)前/g, '')
+          .replace(/\b(?:Worked|Thought|Thinking|Working|Running)\s+for\s+<?(?:\d+\s*(?:[hms]|secs?|mins?|hours?)\s*)+/gi, '')
+          .replace(/(?:已思考|思考了|正在思考|已工作|已运行|运行了|正在运行)\s*<?(?:\d+\s*[时分秒hms]\s*)+/gi, '')
+          .replace(/^<?(?:\d+\s*[时分秒hms]\s*)+$/i, '')
+          .replace(/^(?:Running|Working|Working\.\.\.|Thinking|Thinking\.\.\.|Streaming|正在运行|正在运行\.\.\.|深度思考中|运行中|已运行|已停止|流式输出)$/i, '')
+          .trim();
+        if (!cleaned) continue;
+        textLen += cleaned.length;
+        chunks.push(cleaned);
+      }}
     }}
     const tail = chunks.slice(-14).join('|').slice(-320);
     return textLen + ':' + chunks.length + ':' + tail;
@@ -1548,12 +1646,14 @@ fn build_unified_inject_js(
   }}
 
   function cancelCountdown(byUser) {{
+    const prevMode = state.countdownMode;
+    const prevTargetCid = state.countdownTarget && state.countdownTarget.convId;
     state.recoveryToken++;
     clearCountdownTimer();
     if (byUser) {{
-      const cs = getCurConvState();
-      cs.lastChangeAt = Date.now();
-      state.noticeText = '已取消本次自动恢复';
+      const cs = getOrCreateConvState(prevTargetCid || getCurrentConvId());
+      resetConvIdleTimer(cs, prevMode === 'retry-btn');
+      state.noticeText = '已取消本次重试，已从 0 重新计时';
       state.noticeUntil = Date.now() + 3000;
     }}
     renderHud();
@@ -1561,9 +1661,10 @@ fn build_unified_inject_js(
 
   async function doRecover(mode, expectedToken, target) {{
     if (!verifyRecoveryTarget(target, expectedToken) || state.recovering) return;
+    const cs = getOrCreateConvState(target.convId);
+    if (cs.circuitBroken) return;
     state.recovering = true;
     renderHud();
-    const cs = getOrCreateConvState(target.convId);
     const label = target.title ? ('「' + target.title.slice(0, 18) + '」(' + target.convId.slice(0, 8) + ')') : target.convId.slice(0, 8);
     try {{
       if (mode === 'retry-btn') {{
@@ -1571,34 +1672,54 @@ fn build_unified_inject_js(
         const rb = findRetryBtn();
         if (rb) {{
           cs.taskRetryCount++;
+          cs.retryBtnCooldownUntil = Date.now() + 8000;
           state.lastEvent = new Date().toLocaleTimeString() + ' ' + label + ' 自动点击官方重试 (' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')';
           rb.click();
         }}
       }} else {{
         if (!verifyRecoveryTarget(target, expectedToken)) return;
+        const postStopTarget = {{ ...target, mode: 'send' }};
         const cb = getCancelBtn();
         if (cb) cb.click();
         const t0 = Date.now();
-        while (Date.now() - t0 < 4000) {{
+        let retriedCancel = false;
+        while (Date.now() - t0 < 4500) {{
           await new Promise(r => setTimeout(r, 300));
-          // 等待停止按钮消失期间仍须强校验目标会话未切换、未暂停、未进展
-          if (!verifyRecoveryTarget({{ ...target, mode: 'send' }}, expectedToken)) return;
+          // 已点击停止后仅校验未切会话/未暂停/未开启新轮次，不再因停止导致的 DB 取消态 signature 变更而误中止
+          if (!verifyRecoveryTarget(postStopTarget, expectedToken)) return;
           if (!getCancelBtn()) break;
+          if (!retriedCancel && Date.now() - t0 >= 2200) {{
+            retriedCancel = true;
+            const cb2 = getCancelBtn();
+            if (cb2) cb2.click();
+          }}
         }}
-        if (!verifyRecoveryTarget({{ ...target, mode: 'send' }}, expectedToken)) return;
-        await new Promise(r => setTimeout(r, 350));
-        if (!verifyRecoveryTarget({{ ...target, mode: 'send' }}, expectedToken)) return;
-        const res = sendTextToComposer('继续', true, expectedToken, target);
-        if (res.reason === 'aborted') return;
-        cs.taskRetryCount++;
-        state.lastEvent = res.ok
-          ? (new Date().toLocaleTimeString() + ' ' + label + ' 静默超时，确认目标后自动停止并发送「继续」(' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')')
-          : (new Date().toLocaleTimeString() + ' ' + label + ' 已停止假死会话（保留了输入框草稿）');
+        if (!verifyRecoveryTarget(postStopTarget, expectedToken)) return;
+        if (getCancelBtn()) {{
+          cs.taskRetryCount++;
+          state.lastEvent = new Date().toLocaleTimeString() + ' ' + label + ' 尝试停止假死会话未响应 (' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')';
+        }} else {{
+          await new Promise(r => setTimeout(r, 350));
+          if (!verifyRecoveryTarget(postStopTarget, expectedToken)) return;
+          const res = sendTextToComposer('继续', true, expectedToken, postStopTarget);
+          if (res.reason === 'aborted') return;
+          cs.taskRetryCount++;
+          if (res.ok) {{
+            // 标记即将到来的 1 次新 USER_INPUT 轮次由防卡死自动发送「继续」触发，避免心跳误清 taskRetryCount 与熔断状态
+            cs.expectAutoTurnFromIdx = typeof target.turnUserIdx === 'number' && target.turnUserIdx >= 0
+              ? target.turnUserIdx
+              : cs.lastBackendTurnIdx;
+            cs.expectAutoTurnUntil = Date.now() + 45000;
+          }}
+          state.lastEvent = res.ok
+            ? (new Date().toLocaleTimeString() + ' ' + label + ' 静默超时，确认目标后自动停止并发送「继续」(' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')')
+            : (new Date().toLocaleTimeString() + ' ' + label + ' 已停止假死会话（保留了输入框草稿）');
+        }}
       }}
       if (cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask) {{
         cs.circuitBroken = true;
       }}
-      cs.lastChangeAt = Date.now();
+      resetConvIdleTimer(cs, false);
       cs.lastSig = getChatSig();
     }} finally {{
       state.recovering = false;
@@ -1891,10 +2012,10 @@ fn build_unified_inject_js(
 
     // 3. 更新侧栏疑似卡住提醒微胶囊与轻量浮动提示条（只提醒，不误操作当前页）
     const curCid = getCurrentConvId();
-    const stalledBg = (state.monitor && Array.isArray(state.monitor.stalledBackground))
+    const stalledBg = (state.cfg.watchdogEnabled && state.monitor && Array.isArray(state.monitor.stalledBackground))
       ? state.monitor.stalledBackground.filter(s => s && s.conversationId && s.conversationId !== curCid)
       : [];
-    if (stalledBg.length > 0 && !state.localPaused) {{
+    if (state.cfg.watchdogEnabled && stalledBg.length > 0 && !state.localPaused) {{
       const top = stalledBg[0];
       currentSidebarAlertTarget = top;
       sbAlertPill.style.display = 'inline-flex';
@@ -1944,7 +2065,9 @@ fn build_unified_inject_js(
     else if (cs.circuitBroken) {{
       cs.circuitBroken = false;
       cs.taskRetryCount = 0;
-      cs.lastChangeAt = Date.now();
+      cs.expectAutoTurnUntil = 0;
+      cs.expectAutoTurnFromIdx = -1;
+      resetConvIdleTimer(cs, true);
       renderHud();
     }}
   }});
@@ -1984,8 +2107,8 @@ fn build_unified_inject_js(
       if (state.countdownTimer || state.countdownLeft > 0) {{
         cancelCountdown(false);
       }}
-      // 切页后 2.5s 内作为 DOM 渲染基线对齐期，仅更新 lastSig 不重置 lastChangeAt，避免历史消息加载瞬间误清计时
-      cs.domSettleUntil = Date.now() + 2500;
+      // 切页后 3.5s 内作为 DOM 渲染/汉化/翻译基线对齐期，仅更新 lastSig 不重置 lastChangeAt，避免历史消息加载瞬间误清计时
+      cs.domSettleUntil = Date.now() + 3500;
       cs.lastSig = getChatSig();
     }}
     applyLocalization();
@@ -2006,10 +2129,15 @@ fn build_unified_inject_js(
       const rb = findRetryBtn();
       if (rb) {{
         state.running = false;
-        const tgt = buildRecoveryTarget('retry-btn');
-        if (tgt) startCountdown('retry-btn', tgt);
+        if (Date.now() >= (cs.retryBtnCooldownUntil || 0)) {{
+          const tgt = buildRecoveryTarget('retry-btn');
+          if (tgt) startCountdown('retry-btn', tgt);
+        }} else {{
+          renderHud();
+        }}
         return;
       }}
+      cs.retryBtnCooldownUntil = 0;
       state.running = false;
       // 仅当后端未标记该会话仍在运行时才重置本地基准，避免切页瞬间渲染延迟误清计时
       const trackedRunning = !!(state.monitor && Array.isArray(state.monitor.sessions) && state.monitor.sessions.some(s => s && s.conversationId === curCid));
@@ -2023,10 +2151,13 @@ fn build_unified_inject_js(
     if (!state.running) {{
       state.running = true;
       cs.lastSig = sig;
-      // 若该会话已有跨页保留的后端/本地计时，切回来时不清空 lastChangeAt！
+      // 若该会话已有跨页保留的后端/本地计时，切回来时不清空 lastChangeAt（同时避开尚未确认本地取消重置的过期快照）
       const tracked = state.monitor && Array.isArray(state.monitor.sessions) && state.monitor.sessions.find(s => s && s.conversationId === curCid);
       if (tracked && typeof tracked.idleSec === 'number') {{
-        cs.lastChangeAt = Date.now() - Math.max(0, tracked.idleSec) * 1000;
+        const hasPendingLocalReset = (cs.timerResetSeq || 0) > (typeof tracked.ackedTimerResetSeq === 'number' ? tracked.ackedTimerResetSeq : 0);
+        if (!hasPendingLocalReset) {{
+          cs.lastChangeAt = Date.now() - Math.max(0, tracked.idleSec) * 1000;
+        }}
       }}
       renderHud();
       return;
@@ -2051,6 +2182,7 @@ fn build_unified_inject_js(
     if ((Date.now() - cs.lastChangeAt) / 1000 >= state.cfg.watchdogIdleSec) {{
       const tgt = buildRecoveryTarget('stall');
       if (tgt) startCountdown('stall', tgt);
+      renderHud();
     }} else {{
       renderHud();
     }}
@@ -2076,7 +2208,11 @@ fn build_unified_inject_js(
       state.cfg = next;
       if (nextMetrics !== undefined) state.metrics = nextMetrics;
       if (nextProgress !== undefined) applyTurnProgress(nextProgress);
-      if (nextMonitor !== undefined) applyMonitorSnapshot(nextMonitor);
+      if (!next.watchdogEnabled) {{
+        state.monitor = null;
+      }} else if (nextMonitor !== undefined) {{
+        applyMonitorSnapshot(nextMonitor);
+      }}
       if (!isWatchdogActive()) {{
         cancelCountdown(false);
       }}
@@ -2095,16 +2231,22 @@ fn build_unified_inject_js(
       renderHud();
     }},
     setLocalPaused: (paused) => setLocalPaused(paused),
-    getPageWatchdogReport: () => ({{
-      convId: getCurrentConvId(),
-      title: getCurrentConvTitle(),
-      running: !!getCancelBtn(),
-      toolRunning: isToolRunning(),
-      domSig: getChatSig(),
-      localPaused: state.localPaused,
-      lastEvent: state.lastEvent,
-      sidebarRunning: collectSidebarRunning(),
-    }}),
+    getPageWatchdogReport: () => {{
+      const cid = getCurrentConvId();
+      const cs = getOrCreateConvState(cid);
+      return {{
+        convId: cid,
+        title: getCurrentConvTitle(cid),
+        running: !!getCancelBtn(),
+        ...getToolActivity(),
+        domSig: getChatSig(),
+        domSettling: Date.now() < (cs.domSettleUntil || 0),
+        localPaused: state.localPaused,
+        timerResetSeq: cs.timerResetSeq || 0,
+        lastEvent: state.lastEvent,
+        sidebarRunning: collectSidebarRunning(),
+      }};
+    }},
     getWatchdogState: () => {{
       const cid = getCurrentConvId();
       const cs = getOrCreateConvState(cid);
@@ -2118,6 +2260,7 @@ fn build_unified_inject_js(
         localPaused: state.localPaused,
         running: state.running,
         toolRunning: isToolRunning(),
+        domSettling: Date.now() < (cs.domSettleUntil || 0),
         convId: cid,
         backendConvId: cid,
         backendTurnIdx: cs.lastBackendTurnIdx,
@@ -2126,11 +2269,13 @@ fn build_unified_inject_js(
         backendMaxStepIdx: cs.turnProgress ? cs.turnProgress.maxStepIdx : null,
         lastBackendProgressAt: cs.lastBackendProgressAt,
         idleSec: Math.max(0, Math.floor((Date.now() - cs.lastChangeAt) / 1000)),
+        timerResetSeq: cs.timerResetSeq || 0,
         countdownLeft: state.countdownLeft,
         countdownMode: state.countdownMode,
         countdownTarget: state.countdownTarget,
         recovering: state.recovering,
         recoveryToken: state.recoveryToken,
+        lastVerifyFailReason: state.lastVerifyFailReason,
         taskRetryCount: cs.taskRetryCount,
         circuitBroken: cs.circuitBroken,
         stalledBackgroundCount: (state.monitor && Array.isArray(state.monitor.stalledBackground)) ? state.monitor.stalledBackground.length : 0,
@@ -2232,7 +2377,7 @@ fn pull_page_watchdog_report(ws_url: &str, page_url: &str, page_title: &str) -> 
 
     if let Ok(res) = eval_cdp(
         ws_url,
-        "window.__agyToolkitInjectV13?.getPageWatchdogReport?.() || null",
+        "(window.__agyToolkitInjectV16 || window.__agyToolkitInjectV15)?.getPageWatchdogReport?.() || null",
     ) {
         if let Some(val) = res.pointer("/result/result/value") {
             if !val.is_null() {
@@ -2311,15 +2456,13 @@ pub fn sync_inject_and_monitor(
 /// 同步注入/更新统一增强脚本到当前所有 Antigravity 聊天页面
 pub fn sync_inject_enhancements(cfg: &EnhancementConfig) -> Result<String, String> {
     let (_, pages) = find_hub_pages()?;
-    let mut reports: Vec<PageWatchdogReport> = Vec::with_capacity(pages.len());
-    for page in &pages {
-        reports.push(pull_page_watchdog_report(
-            &page.ws_url,
-            &page.url,
-            &page.title,
-        ));
-    }
-    let (monitor_snap, _) = watchdog_monitor::poll_all_running_sessions(cfg, &reports);
+    let monitor_snap = cfg.watchdog_enabled.then(|| {
+        let reports: Vec<_> = pages
+            .iter()
+            .map(|page| pull_page_watchdog_report(&page.ws_url, &page.url, &page.title))
+            .collect();
+        watchdog_monitor::poll_all_running_sessions(cfg, &reports).0
+    });
     let mut mounted = 0;
     for page in pages {
         if cfg.localize_zh {
@@ -2341,7 +2484,7 @@ pub fn sync_inject_enhancements(cfg: &EnhancementConfig) -> Result<String, Strin
             cfg,
             metrics.as_ref(),
             turn_progress.as_ref(),
-            Some(&monitor_snap),
+            monitor_snap.as_ref(),
         );
         if eval_cdp(&page.ws_url, &js).is_ok() {
             mounted += 1;
@@ -2501,7 +2644,7 @@ pub fn process_pending_thought_translations() -> Result<(), String> {
     for page in pages {
         let Ok(res) = eval_cdp(
             &page.ws_url,
-            "window.__agyToolkitInjectV13?.drainPendingThoughts?.() || []",
+            "window.__agyToolkitInjectV16?.drainPendingThoughts?.() || []",
         ) else {
             continue;
         };
@@ -2525,7 +2668,7 @@ pub fn process_pending_thought_translations() -> Result<(), String> {
         if !translated_map.is_empty() {
             if let Ok(map_json) = serde_json::to_string(&translated_map) {
                 let apply_js = format!(
-                    "window.__agyToolkitInjectV13?.applyThoughtTranslations?.({map_json})"
+                    "window.__agyToolkitInjectV16?.applyThoughtTranslations?.({map_json})"
                 );
                 let _ = eval_cdp(&page.ws_url, &apply_js);
             }
