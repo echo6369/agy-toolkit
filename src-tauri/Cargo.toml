@@ -1,6 +1,6 @@
 [package]
 name = "agy-toolkit"
-version = "0.2.0"
+version = "0.3.0"
 description = "AgyToolkit - Antigravity 纯本地零风控桌面工具箱"
 authors = ["echo6369"]
 license = "MIT"
