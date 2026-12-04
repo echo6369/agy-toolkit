@@ -25,10 +25,18 @@ const BADGE: Record<CodexCategory, string> = {
   FAILED: "pill-red", CANCELLED: "pill-gray", EXECUTED: "pill-blue", OTHER: "pill-gray",
 };
 
+function formatUsageTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
 function formValues(config: CodexConfigValues): Draft {
   return {
     executionSandbox: config.executionSandbox ?? "workspace-write",
     executionNetworkAccess: config.executionNetworkAccess === true ? "true" : "false",
+    reuseThread: config.reuseThread === false ? "false" : "true",
+    ephemeralThreads: config.ephemeralThreads === true ? "true" : "false",
     apiBaseUrl: config.apiBaseUrl ?? "",
     defaultExecutionEffort: config.defaultExecutionEffort ?? "",
     defaultModel: config.defaultModel ?? "",
@@ -52,6 +60,8 @@ function configValue(field: Field, input: string): SaveChange["changes"][string]
     case "maxHistoryEntries":
       return Number(value);
     case "executionNetworkAccess":
+    case "reuseThread":
+    case "ephemeralThreads":
     case "enableHistoryLog":
     case "allowProjectPolicyOverrides":
       return value === "true";
@@ -398,6 +408,37 @@ export function CodexReviewView({ notify }: { notify: (message: string, error?: 
                       : m.sandboxNetworkOfflineHint}
                 </small>
               </label>
+              <label className="review-full">
+                <span>{m.fields.reuseThread}</span>
+                <select
+                  className="select"
+                  value={draft.reuseThread}
+                  onChange={(event) => setField("reuseThread", event.target.value)}
+                >
+                  <option value="true">{m.reuseThreadEnabled}</option>
+                  <option value="false">{m.reuseThreadDisabled}</option>
+                </select>
+                <small className="page-desc">
+                  {draft.reuseThread === "true" ? m.reuseThreadEnabledHint : m.reuseThreadDisabledHint}
+                </small>
+              </label>
+              <label className="review-full">
+                <span>{m.fields.ephemeralThreads}</span>
+                <select
+                  className="select"
+                  value={draft.ephemeralThreads}
+                  onChange={(event) => setField("ephemeralThreads", event.target.value)}
+                >
+                  <option value="false">{m.ephemeralDisabled}</option>
+                  <option value="true">{m.ephemeralEnabled}</option>
+                </select>
+                <small className="page-desc">
+                  {draft.ephemeralThreads === "true" ? m.ephemeralEnabledHint : m.ephemeralDisabledHint}
+                </small>
+                {draft.reuseThread === "true" && draft.ephemeralThreads === "true" && (
+                  <small className="review-warning">{m.ephemeralReuseConflictHint}</small>
+                )}
+              </label>
               <label>
                 <span>{m.fields.defaultDiffMode}</span>
                 <select className="select" value={draft.defaultDiffMode} onChange={(event) => setField("defaultDiffMode", event.target.value)}>
@@ -494,6 +535,15 @@ export function CodexReviewView({ notify }: { notify: (message: string, error?: 
                           <td className="review-wrap mono">{entry.cwd}</td>
                           <td className="review-wrap">
                             <div>{typeof kind === "string" ? kind : entry.kind ?? "—"}{entry.model && " · " + entry.model}</div>
+                            {entry.usage && entry.usage.totalTokens > 0 && (
+                              <div className="mono" style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                                {m.usageLine(
+                                  formatUsageTokens(entry.usage.totalTokens),
+                                  entry.usage.cacheHitRate.toFixed(1),
+                                  entry.usage.calls
+                                )}
+                              </div>
+                            )}
                             {entry.summary && <p>{entry.summary}</p>}
                             {entry.error && entry.error !== entry.summary && (
                               <details><summary>{m.details}</summary><pre>{entry.error}</pre></details>

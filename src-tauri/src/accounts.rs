@@ -1,4 +1,4 @@
-use crate::models::{AccountProfile, SwitchLogEntry};
+use crate::models::{AccountProfile, AppStateData, SwitchLogEntry};
 use crate::storage::{save_state, vaults_dir};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -75,8 +76,12 @@ pub fn read_agy_version() -> String {
 /// 列出当前用户且路径严格匹配当前官方 Antigravity.exe 的进程 PID
 /// （采用原生 Win32 ToolHelp + TokenUser SID 校验，耗时 <2ms，绝不触碰其他 Windows 用户或其他目录客户端）
 pub fn list_my_agy_pids() -> Vec<u32> {
+    checked_my_agy_pids().unwrap_or_default()
+}
+
+fn checked_my_agy_pids() -> Result<Vec<u32>, String> {
     let Some(exe) = agy_exe_path() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let target_lower = exe.to_string_lossy().to_lowercase();
 
@@ -96,7 +101,7 @@ pub fn list_my_agy_pids() -> Vec<u32> {
             PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         };
 
-        fn read_token_user_buf(proc_handle: HANDLE) -> Option<Vec<u8>> {
+        fn read_token_user_buf(proc_handle: HANDLE) -> Option<Vec<usize>> {
             unsafe {
                 let mut token = HANDLE::default();
                 if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_err() {
@@ -108,7 +113,7 @@ pub fn list_my_agy_pids() -> Vec<u32> {
                     let _ = CloseHandle(token);
                     return None;
                 }
-                let mut buf = vec![0u8; len as usize];
+                let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
                 let ok = GetTokenInformation(
                     token,
                     TokenUser,
@@ -127,14 +132,14 @@ pub fn list_my_agy_pids() -> Vec<u32> {
         }
 
         let Some(my_user_buf) = (unsafe { read_token_user_buf(GetCurrentProcess()) }) else {
-            return Vec::new();
+            return Err("无法读取当前 Windows 用户 SID".to_string());
         };
         let my_sid = unsafe { (*(my_user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
 
         let mut pids = Vec::new();
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return Vec::new();
+                return Err("无法枚举 Antigravity 进程".to_string());
             };
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -142,7 +147,11 @@ pub fn list_my_agy_pids() -> Vec<u32> {
             };
             let mut path_buf = vec![0u16; 1024];
 
-            if Process32FirstW(snap, &mut entry).is_ok() {
+            if let Err(e) = Process32FirstW(snap, &mut entry) {
+                let _ = CloseHandle(snap);
+                return Err(format!("无法读取进程列表: {e}"));
+            }
+            {
                 loop {
                     let name_len = entry
                         .szExeFile
@@ -181,19 +190,54 @@ pub fn list_my_agy_pids() -> Vec<u32> {
                             let _ = CloseHandle(hproc);
                         }
                     }
-                    if Process32NextW(snap, &mut entry).is_err() {
+                    if let Err(e) = Process32NextW(snap, &mut entry) {
+                        if e.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
+                            let _ = CloseHandle(snap);
+                            return Err(format!("无法继续枚举进程: {e}"));
+                        }
                         break;
                     }
                 }
             }
             let _ = CloseHandle(snap);
         }
-        pids
+        Ok(pids)
     }
     #[cfg(not(windows))]
     {
         let _ = target_lower;
-        Vec::new()
+        Ok(Vec::new())
+    }
+}
+
+fn run_stop_powershell(script: &str, phase: &str, timeout: Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut child = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{phase}启动 PowerShell 失败: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("{phase} PowerShell 退出状态: {status}")),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            result => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+                return Err(match result {
+                    Err(e) => format!("{phase}读取 PowerShell 状态失败: {e}"),
+                    _ => format!("{phase} PowerShell 超时"),
+                });
+            }
+        }
     }
 }
 
@@ -202,8 +246,7 @@ pub fn stop_my_agy_instance() -> Result<(), String> {
     let Some(exe) = agy_exe_path() else {
         return Ok(());
     };
-    let pids = list_my_agy_pids();
-    if pids.is_empty() {
+    if checked_my_agy_pids()?.is_empty() {
         return Ok(());
     }
 
@@ -212,11 +255,12 @@ pub fn stop_my_agy_instance() -> Result<(), String> {
     // 1. 先向当前用户匹配路径的主窗口发送优雅关闭信号（严禁使用 taskkill /IM 全局查杀）
     let graceful_ps = format!(
         r#"$target = '{target_exe}'.ToLowerInvariant();
-$me = $env:USERNAME;
+$ErrorActionPreference = "Stop";
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
 $myPids = @();
-Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{
+Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" | ForEach-Object {{
     if ($_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant() -eq $target) {{
-        $owner = try {{ (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop).User }} catch {{ $null }};
+        $owner = try {{ (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid }} catch {{ $null }};
         if ($owner -and $owner.Equals($me, [System.StringComparison]::OrdinalIgnoreCase)) {{
             $myPids += [int]$_.ProcessId
         }}
@@ -229,14 +273,13 @@ foreach ($pidVal in $myPids) {{
     }}
 }}"#
     );
-    let _ = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-Command", &graceful_ps])
-        .output();
+    let command_timeout = Duration::from_secs(5);
+    let graceful_error = run_stop_powershell(&graceful_ps, "优雅关闭", command_timeout).err();
 
     // 最多等待 2.4 秒观察其是否优雅退出
     for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(300));
-        if list_my_agy_pids().is_empty() {
+        if checked_my_agy_pids()?.is_empty() {
             return Ok(());
         }
     }
@@ -244,12 +287,13 @@ foreach ($pidVal in $myPids) {{
     // 2. 若仍有残留，仅沿精确匹配的主进程 PID 树自底向上清理（涵盖其专属 language_server 子进程）
     let tree_kill_ps = format!(
         r#"$target = '{target_exe}'.ToLowerInvariant();
-$me = $env:USERNAME;
-$allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue;
+$ErrorActionPreference = "Stop";
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
+$allProcs = Get-CimInstance Win32_Process;
 $roots = New-Object 'System.Collections.Generic.HashSet[int]';
 foreach ($p in $allProcs) {{
     if ($p.Name -eq 'Antigravity.exe' -and $p.ExecutablePath -and $p.ExecutablePath.ToLowerInvariant() -eq $target) {{
-        $owner = try {{ (Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction Stop).User }} catch {{ $null }};
+        $owner = try {{ (Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop).Sid }} catch {{ $null }};
         if ($owner -and $owner.Equals($me, [System.StringComparison]::OrdinalIgnoreCase)) {{
             $null = $roots.Add([int]$p.ProcessId)
         }}
@@ -257,7 +301,9 @@ foreach ($p in $allProcs) {{
 }}
 if ($roots.Count -gt 0) {{
     $childrenByParent = @{{}};
+    $processById = @{{}};
     foreach ($p in $allProcs) {{
+        $processById[[int]$p.ProcessId] = $p;
         $ppid = [int]$p.ParentProcessId;
         if (-not $childrenByParent.ContainsKey($ppid)) {{ $childrenByParent[$ppid] = New-Object System.Collections.ArrayList }}
         $null = $childrenByParent[$ppid].Add([int]$p.ProcessId)
@@ -267,24 +313,53 @@ if ($roots.Count -gt 0) {{
     foreach ($r in $roots) {{
         if ($toKill.Add($r)) {{ $queue.Enqueue($r) }}
     }}
+    $order = New-Object 'System.Collections.Generic.List[int]';
     while ($queue.Count -gt 0) {{
         $cur = $queue.Dequeue();
+        $order.Add($cur);
         if ($childrenByParent.ContainsKey($cur)) {{
             foreach ($child in $childrenByParent[$cur]) {{
                 if ($toKill.Add($child)) {{ $queue.Enqueue($child) }}
             }}
         }}
     }}
-    foreach ($killPid in $toKill) {{
-        Stop-Process -Id $killPid -Force -ErrorAction SilentlyContinue
+    $order.Reverse();
+    foreach ($killPid in $order) {{
+        $original = $processById[$killPid];
+        $running = Get-CimInstance Win32_Process -Filter "ProcessId=$killPid";
+        if ($running -and $running.CreationDate -eq $original.CreationDate) {{
+            $owner = try {{ (Invoke-CimMethod -InputObject $running -MethodName GetOwnerSid).Sid }} catch {{ $null }};
+            if ($owner -eq $me) {{
+                Stop-Process -Id $killPid -Force -ErrorAction Continue
+            }}
+        }}
     }}
+    if ($Error.Count -gt 0) {{ exit 1 }}
 }}"#
     );
-    let _ = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-Command", &tree_kill_ps])
-        .output();
-    std::thread::sleep(Duration::from_millis(700));
-    Ok(())
+    let force_error = run_stop_powershell(&tree_kill_ps, "强制关闭", command_timeout).err();
+    confirm_agy_exit(Duration::from_secs(3), checked_my_agy_pids, [graceful_error, force_error])
+}
+
+fn confirm_agy_exit(
+    timeout: Duration,
+    mut list: impl FnMut() -> Result<Vec<u32>, String>,
+    command_errors: [Option<String>; 2],
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = list()?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            let mut details = vec![format!("Antigravity 仍在运行，残留 PID: {remaining:?}")];
+            details.extend(command_errors.into_iter().flatten());
+            return Err(details.join("，"));
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(200)));
+    }
 }
 
 /// 启动本地官方原版 Antigravity.exe（带 --remote-debugging-port=0，并按配置注入免 TUN 本地代理）
@@ -316,12 +391,21 @@ pub(crate) mod win_cred {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn read_system_credential() -> Result<(Vec<u8>, Option<String>), String> {
+    pub fn read_system_credential() -> Result<Credential, String> {
+        read_optional_system_credential()?
+            .ok_or_else(|| "找不到 Antigravity 的 Windows 凭据，请确认已登录".to_string())
+    }
+
+    pub fn read_optional_system_credential() -> Result<Option<Credential>, String> {
         let target_w = to_wide(CRED_TARGET_NAME);
         let mut pcred: *mut CREDENTIALW = ptr::null_mut();
         unsafe {
-            CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred)
-                .map_err(|e| format!("读取 Windows 凭据 ({CRED_TARGET_NAME}) 失败（请确认 Antigravity 已登录）: {e}"))?;
+            if let Err(e) = CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred) {
+                if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(format!("读取 Windows 凭据失败: {e}"));
+            }
             let cred = &*pcred;
             let blob = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
                 Vec::new()
@@ -335,7 +419,18 @@ pub(crate) mod win_cred {
                 cred.UserName.to_string().ok()
             };
             CredFree(pcred as *const _);
-            Ok((blob, user_name))
+            Ok(Some((blob, user_name)))
+        }
+    }
+
+    pub fn clear_system_credential() -> Result<(), String> {
+        let target = to_wide(CRED_TARGET_NAME);
+        match unsafe { windows::Win32::Security::Credentials::CredDeleteW(
+            PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0,
+        ) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(e) => Err(format!("删除 Windows 凭据失败: {e}")),
         }
     }
 
@@ -423,6 +518,65 @@ fn vault_file_path(account_id: &str) -> PathBuf {
     vaults_dir().join(format!("{account_id}.vault"))
 }
 
+#[cfg(windows)]
+fn read_vault_payload(account_id: &str) -> Result<CredentialVaultPayload, String> {
+    let cipher = fs::read(vault_file_path(account_id))
+        .map_err(|_| "该账号尚未保存凭据快照，请先登录该账号后点击「捕获当前凭据」".to_string())?;
+    let plain = win_cred::dpapi_decrypt(&cipher)?;
+    serde_json::from_slice(&plain).map_err(|e| format!("解析凭据快照失败: {e}"))
+}
+
+#[cfg(windows)]
+fn current_credential_payload() -> Result<CredentialVaultPayload, String> {
+    let (blob, user_name) = win_cred::read_system_credential()?;
+    Ok(CredentialVaultPayload {
+        credential_blob_b64: B64.encode(&blob),
+        credential_user_name: user_name,
+        user_scope: read_user_scope(&agy_roaming_dir().join("credential-user-scope"))?,
+        saved_at: Utc::now().to_rfc3339(),
+    })
+}
+
+#[cfg(windows)]
+fn write_vault_payload(account_id: &str, payload: &CredentialVaultPayload) -> Result<(), String> {
+    let plain = serde_json::to_vec(payload).map_err(|e| format!("序列化凭据快照失败: {e}"))?;
+    let encrypted = win_cred::dpapi_encrypt(&plain)?;
+    fs::write(vault_file_path(account_id), encrypted)
+        .map_err(|e| format!("写入加密快照文件失败: {e}"))
+}
+
+fn vault_payload_email(payload: &CredentialVaultPayload) -> Option<String> {
+    let blob = B64.decode(&payload.credential_blob_b64).ok()?;
+    extract_email_from_blob(&blob)
+}
+
+fn refresh_matching_credential(
+    previous: &CredentialVaultPayload,
+    current: &CredentialVaultPayload,
+    save: impl FnOnce(&CredentialVaultPayload) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    // 以两份凭据自身的邮箱为准，避免使用可能滞后的界面邮箱或上次登录缓存。
+    let (Some(previous_email), Some(current_email)) =
+        (vault_payload_email(previous), vault_payload_email(current))
+    else {
+        return Ok(None);
+    };
+    if !previous_email.eq_ignore_ascii_case(&current_email) {
+        return Ok(None);
+    }
+    save(current)?;
+    Ok(Some(current_email))
+}
+
+#[cfg(windows)]
+fn refresh_active_vault(account_id: &str) -> Result<Option<String>, String> {
+    let previous = read_vault_payload(account_id)?;
+    let current = current_credential_payload()?;
+    refresh_matching_credential(&previous, &current, |payload| {
+        write_vault_payload(account_id, payload)
+    })
+}
+
 /// 从凭据原始 JSON 字节中纯本地提取 id_token_email（绝不联网）
 fn extract_email_from_blob(blob: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(blob).ok()?;
@@ -469,12 +623,7 @@ pub fn read_current_login_email() -> Option<String> {
 pub fn read_vault_email(account_id: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        let path = vault_file_path(account_id);
-        let cipher = fs::read(path).ok()?;
-        let plain = win_cred::dpapi_decrypt(&cipher).ok()?;
-        let payload: CredentialVaultPayload = serde_json::from_slice(&plain).ok()?;
-        let blob = B64.decode(&payload.credential_blob_b64).ok()?;
-        extract_email_from_blob(&blob)
+        vault_payload_email(&read_vault_payload(account_id).ok()?)
     }
     #[cfg(not(windows))]
     {
@@ -487,22 +636,9 @@ pub fn read_vault_email(account_id: &str) -> Option<String> {
 pub fn snapshot_current_credential(account_id: &str) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        let (blob, user_name) = win_cred::read_system_credential()?;
-        let detected_email = extract_email_from_blob(&blob);
-        let scope_path = agy_roaming_dir().join("credential-user-scope");
-        let user_scope = fs::read_to_string(&scope_path).ok();
-
-        let payload = CredentialVaultPayload {
-            credential_blob_b64: B64.encode(&blob),
-            credential_user_name: user_name,
-            user_scope,
-            saved_at: Utc::now().to_rfc3339(),
-        };
-        let plain =
-            serde_json::to_vec(&payload).map_err(|e| format!("序列化凭据快照失败: {e}"))?;
-        let encrypted = win_cred::dpapi_encrypt(&plain)?;
-        fs::write(vault_file_path(account_id), encrypted)
-            .map_err(|e| format!("写入加密快照文件失败: {e}"))?;
+        let payload = current_credential_payload()?;
+        let detected_email = vault_payload_email(&payload);
+        write_vault_payload(account_id, &payload)?;
         Ok(detected_email)
     }
     #[cfg(not(windows))]
@@ -512,79 +648,154 @@ pub fn snapshot_current_credential(account_id: &str) -> Result<Option<String>, S
     }
 }
 
-/// 从指定账号的 .vault 文件解密并写回系统凭据管理器
-pub fn restore_credential_snapshot(account_id: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let path = vault_file_path(account_id);
-        let cipher = fs::read(&path)
-            .map_err(|_| "该账号尚未保存凭据快照，请先登录该账号后点击「捕获当前凭据」".to_string())?;
-        let plain = win_cred::dpapi_decrypt(&cipher)?;
-        let payload: CredentialVaultPayload =
-            serde_json::from_slice(&plain).map_err(|e| format!("解析凭据快照失败: {e}"))?;
-        let blob = B64
-            .decode(&payload.credential_blob_b64)
-            .map_err(|e| format!("解码凭据数据失败: {e}"))?;
+type Credential = (Vec<u8>, Option<String>);
 
-        win_cred::write_system_credential(&blob, payload.credential_user_name.as_deref())?;
-
-        if let Some(scope) = payload.user_scope {
-            let scope_path = agy_roaming_dir().join("credential-user-scope");
-            let _ = fs::create_dir_all(agy_roaming_dir());
-            fs::write(&scope_path, scope)
-                .map_err(|e| format!("写入 credential-user-scope 失败: {e}"))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = account_id;
-        Err("当前 V1 仅实现 Windows DPAPI 凭据快照".to_string())
+fn read_user_scope(path: &std::path::Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(scope) => Ok(Some(scope)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取 credential-user-scope 失败: {e}")),
     }
 }
 
-/// 完整安全切号流程：
-/// 1. 优雅关闭当前官方 Antigravity
-/// 2. 回写当前激活账号的最新 token（防止旧快照过期导致 invalid_grant）
-/// 3. 恢复目标账号的加密凭据快照
-/// 4. 启动官方原版 Antigravity.exe
+fn set_user_scope(path: &std::path::Path, scope: Option<&str>) -> Result<(), String> {
+    if let Some(scope) = scope {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("创建账号配置目录失败: {e}"))?;
+        }
+        return crate::storage::atomic_write(path, scope.as_bytes());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除 credential-user-scope 失败: {e}")),
+    }
+}
+
+fn commit_account_switch(
+    target: &Credential,
+    target_scope: Option<&str>,
+    previous: Option<&Credential>,
+    previous_scope: Option<&str>,
+    write_credential: impl Fn(Option<&Credential>) -> Result<(), String>,
+    write_scope: impl Fn(Option<&str>) -> Result<(), String>,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let result = write_credential(Some(target))
+        .and_then(|()| write_scope(target_scope))
+        .and_then(|()| save());
+    if let Err(err) = result {
+        let rollback_errors: Vec<_> = [write_credential(previous), write_scope(previous_scope)]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        return if rollback_errors.is_empty() {
+            Err(format!("{err}，已恢复切换前的凭据和账号 scope"))
+        } else {
+            Err(format!("{err}，回滚失败: {}", rollback_errors.join("，")))
+        };
+    }
+    Ok(())
+}
+
+fn validate_switch_target(state: &AppStateData, target_id: &str) -> Result<(), String> {
+    if !state.accounts.iter().any(|a| a.id == target_id) {
+        return Err("未找到目标账号".to_string());
+    }
+    if !vault_file_path(target_id).exists() {
+        return Err("目标账号尚未捕获凭据快照，请先登录该账号并点击「捕获当前登录」".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn switch_to_account(
-    state: &mut crate::models::AppStateData,
+    state: &Mutex<AppStateData>,
     target_id: &str,
+) -> Result<AccountProfile, String> {
+    {
+        let latest = state.lock().map_err(|_| "状态锁异常".to_string())?;
+        validate_switch_target(&latest, target_id)?;
+    }
+    let payload = read_vault_payload(target_id)?;
+    let blob = B64.decode(&payload.credential_blob_b64)
+        .map_err(|e| format!("解码凭据数据失败: {e}"))?;
+    if blob.is_empty() || blob.len() > windows::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
+        || payload.credential_user_name.as_ref().is_some_and(|name| name.contains('\0'))
+    {
+        return Err("目标凭据快照内容无效".to_string());
+    }
+    let target = (blob, payload.credential_user_name);
+
+    // 客户端退出可能耗时，期间允许保存设置或编辑账号资料。
+    let was_running = !checked_my_agy_pids()?.is_empty();
+    stop_my_agy_instance()?;
+    let mut latest = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    let cfg = latest.enhancement.clone();
+    let result = (|| {
+        validate_switch_target(&latest, target_id)?;
+        let previous = win_cred::read_optional_system_credential()?;
+        let scope_path = agy_roaming_dir().join("credential-user-scope");
+        let previous_scope = read_user_scope(&scope_path)?;
+        let mut updated = latest.clone();
+        if let Some(account) = updated.accounts.iter_mut().find(|a| {
+            a.id != target_id && latest.active_account_id.as_deref() == Some(a.id.as_str())
+        }) {
+            if let Ok(Some(email)) = refresh_active_vault(&account.id) {
+                account.email = Some(email);
+            }
+        }
+        let profile =
+            merge_account_switch(&mut updated, target_id, |id| vault_file_path(id).exists())?;
+        commit_account_switch(
+            &target,
+            payload.user_scope.as_deref(),
+            previous.as_ref(),
+            previous_scope.as_deref(),
+            |credential| match credential {
+                Some((blob, name)) => win_cred::write_system_credential(blob, name.as_deref()),
+                None => win_cred::clear_system_credential(),
+            },
+            |scope| set_user_scope(&scope_path, scope),
+            || save_state(&updated),
+        )?;
+        *latest = updated;
+        Ok(profile)
+    })();
+    drop(latest);
+    match result {
+        Ok(profile) => {
+            launch_official_agy(&cfg)?;
+            Ok(profile)
+        }
+        Err(err) if was_running => match launch_official_agy(&cfg) {
+            Ok(_) => Err(format!("{err}，已尝试重新启动切换前的客户端")),
+            Err(e) => Err(format!("{err}，重新启动客户端失败: {e}")),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn switch_to_account(_: &Mutex<AppStateData>, _: &str) -> Result<AccountProfile, String> {
+    Err("当前仅支持 Windows 切换账号".to_string())
+}
+
+fn merge_account_switch(
+    state: &mut AppStateData,
+    target_id: &str,
+    has_vault: impl Fn(&str) -> bool,
 ) -> Result<AccountProfile, String> {
     let target_idx = state
         .accounts
         .iter()
         .position(|a| a.id == target_id)
         .ok_or_else(|| "未找到目标账号".to_string())?;
-
-    if !vault_file_path(target_id).exists() {
-        return Err("目标账号尚未捕获凭据快照，请先登录该账号并点击「捕获当前登录」".to_string());
-    }
-
-    // 1. 优雅停止当前实例
-    stop_my_agy_instance()?;
-
-    // 2. 切走前自动回写当前激活账号的最新凭据
-    if let Some(prev_id) = state.active_account_id.clone() {
-        if prev_id != target_id {
-            if let Ok(Some(em)) = snapshot_current_credential(&prev_id) {
-                if let Some(prev) = state.accounts.iter_mut().find(|a| a.id == prev_id) {
-                    prev.email = Some(em);
-                }
-            }
-        }
-    }
-
-    // 3. 写回目标账号凭据
-    restore_credential_snapshot(target_id)?;
-
-    // 4. 更新本地激活状态与切号时间线
     let now = Utc::now().to_rfc3339();
     state.active_account_id = Some(target_id.to_string());
     for a in &mut state.accounts {
         a.is_active = a.id == target_id;
-        a.has_vault = vault_file_path(&a.id).exists();
+        a.has_vault = has_vault(&a.id);
         if a.is_active {
             a.last_used_at = Some(now.clone());
         }
@@ -600,11 +811,6 @@ pub fn switch_to_account(
         let drain_count = state.switch_logs.len() - 500;
         state.switch_logs.drain(0..drain_count);
     }
-    save_state(state)?;
-
-    // 5. 启动官方原版客户端（若已启用免 TUN 本地代理则自动注入进程树）
-    launch_official_agy(&state.enhancement)?;
-
     Ok(state.accounts[target_idx].clone())
 }
 
@@ -627,4 +833,206 @@ pub fn refresh_vault_flags(state: &mut crate::models::AppStateData) -> bool {
 
 pub fn delete_vault_file(account_id: &str) {
     let _ = fs::remove_file(vault_file_path(account_id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn payload(email: Option<&str>, token: &str) -> CredentialVaultPayload {
+        CredentialVaultPayload {
+            credential_blob_b64: B64
+                .encode(json!({"id_token_email": email, "token": token}).to_string()),
+            credential_user_name: None,
+            user_scope: Some("same-scope".into()),
+            saved_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn matching_credential_email_allows_refresh() {
+        let previous = payload(Some("saved@example.com"), "old");
+        let current = payload(Some("Saved@example.com"), "new");
+        let mut saved = previous.credential_blob_b64.clone();
+        let email = refresh_matching_credential(&previous, &current, |value| {
+            saved.clone_from(&value.credential_blob_b64);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(email.as_deref(), Some("Saved@example.com"));
+        assert_eq!(saved, current.credential_blob_b64);
+    }
+
+    #[test]
+    fn different_credential_email_preserves_vault() {
+        let previous = payload(Some("saved@example.com"), "old");
+        let current = payload(Some("other@example.com"), "new");
+        let email = refresh_matching_credential(&previous, &current, |_| panic!("覆盖了原快照"));
+        assert_eq!(email.unwrap(), None);
+    }
+
+    #[test]
+    fn unverifiable_credential_email_preserves_vault() {
+        let known = payload(Some("saved@example.com"), "old");
+        let unknown = payload(None, "new");
+        for (previous, current) in [(&known, &unknown), (&unknown, &known)] {
+            let email = refresh_matching_credential(previous, current, |_| panic!("覆盖了原快照"));
+            assert_eq!(email.unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn requires_process_exit_even_when_force_command_succeeded() {
+        let residual = confirm_agy_exit(Duration::ZERO, || Ok(vec![17]), [None, None]);
+        assert!(residual.unwrap_err().contains("残留 PID: [17]"));
+
+        let command_error = Some("PowerShell 退出状态: 7".to_string());
+        let failed = confirm_agy_exit(Duration::ZERO, || Ok(vec![17]), [None, command_error.clone()]);
+        assert!(failed.unwrap_err().contains("PowerShell 退出状态"));
+        assert!(confirm_agy_exit(Duration::ZERO, || Ok(Vec::new()), [None, command_error]).is_ok());
+
+        let scan_error = confirm_agy_exit(Duration::ZERO, || Err("枚举失败".into()), [None, None]);
+        assert_eq!(scan_error.unwrap_err(), "枚举失败");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_command_reports_nonzero_exit_and_times_out() {
+        let err = run_stop_powershell("exit 7", "测试关闭", Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("退出状态") && err.contains('7'), "{err}");
+        let err = run_stop_powershell(
+            "Start-Sleep -Seconds 10", "测试关闭", Duration::from_millis(100),
+        ).unwrap_err();
+        assert!(err.contains("超时"), "{err}");
+    }
+
+    #[test]
+    fn account_switch_clears_missing_scope_and_rolls_back_after_write_failure() {
+        use std::cell::RefCell;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let scope = dir.join("credential-user-scope");
+        let previous = (vec![1], Some("旧账号".to_string()));
+        let target = (vec![2], Some("新账号".to_string()));
+        let credential = RefCell::new(Some(previous.clone()));
+
+        for failure in ["scope", "state", "none"] {
+            fs::write(&scope, "旧 scope").unwrap();
+            let err = commit_account_switch(
+                &target,
+                None,
+                Some(&previous),
+                Some("旧 scope"),
+                |value| {
+                    *credential.borrow_mut() = value.cloned();
+                    Ok(())
+                },
+                |value| {
+                    set_user_scope(&scope, value)?;
+                    if failure == "scope" && value.is_none() {
+                        return Err("模拟写入 scope 失败".into());
+                    }
+                    Ok(())
+                },
+                || {
+                    assert_eq!(read_user_scope(&scope).unwrap(), None);
+                    if failure == "state" {
+                        return Err("模拟保存状态失败".into());
+                    }
+                    Ok(())
+                },
+            );
+            if failure == "none" {
+                err.unwrap();
+                assert_eq!(*credential.borrow(), Some(target.clone()));
+                assert_eq!(read_user_scope(&scope).unwrap(), None);
+            } else {
+                assert!(err.unwrap_err().contains("已恢复"));
+                assert_eq!(*credential.borrow(), Some(previous.clone()));
+                assert_eq!(read_user_scope(&scope).unwrap().as_deref(), Some("旧 scope"));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn account_switch_attempts_both_rollbacks_and_reports_errors() {
+        let scope_restored = std::cell::Cell::new(false);
+        let err = commit_account_switch(
+            &(vec![2], None),
+            None,
+            None,
+            Some("旧 scope"),
+            |value| if value.is_none() { Err("模拟删除凭据失败".into()) } else { Ok(()) },
+            |value| {
+                scope_restored.set(value == Some("旧 scope"));
+                Ok(())
+            },
+            || Err("模拟保存状态失败".into()),
+        ).unwrap_err();
+        assert!(scope_restored.get());
+        assert!(err.contains("模拟保存状态失败"));
+        assert!(err.contains("回滚失败: 模拟删除凭据失败"));
+    }
+
+    fn account_state() -> AppStateData {
+        let accounts = ["old", "target", "other"].map(|id| AccountProfile {
+            id: id.into(),
+            name: id.into(),
+            email: None,
+            note: String::new(),
+            color: String::new(),
+            retry_after: None,
+            last_used_at: None,
+            has_vault: true,
+            is_active: id == "old",
+        });
+        AppStateData {
+            active_account_id: Some("old".into()),
+            accounts: accounts.into(),
+            switch_logs: Vec::new(),
+            enhancement: Default::default(),
+            model_prices: Default::default(),
+            last_watchdog_event: None,
+        }
+    }
+
+    #[test]
+    fn switch_merge_keeps_settings_and_account_edits_made_while_client_stops() {
+        let mut latest = account_state();
+        let target_id = latest.accounts[1].id.clone();
+        latest.enhancement.watchdog_idle_sec = 42;
+        latest.accounts[1].name = "renamed".into();
+        latest.accounts[2].note = "new note".into();
+        latest.model_prices.insert(
+            "custom".into(),
+            crate::models::ModelPrice {
+                input_per_million: 9.0,
+                output_per_million: 0.0,
+                cache_read_per_million: 0.0,
+                cache_write_per_million: 0.0,
+            },
+        );
+
+        let switched = merge_account_switch(&mut latest, &target_id, |id| id != "other").unwrap();
+        assert_eq!(latest.enhancement.watchdog_idle_sec, 42);
+        assert_eq!(latest.model_prices["custom"].input_per_million, 9.0);
+        assert_eq!(latest.accounts[2].note, "new note");
+        assert!(!latest.accounts[0].is_active);
+        assert!(!latest.accounts[2].has_vault);
+        assert_eq!(latest.active_account_id.as_deref(), Some("target"));
+        assert!(switched.is_active && switched.last_used_at.is_some());
+        assert_eq!(latest.switch_logs[0].account_name, "renamed");
+    }
+
+    #[test]
+    fn deleted_switch_target_is_rejected_without_state_changes() {
+        let mut latest = account_state();
+        let target_id = latest.accounts.remove(1).id;
+        let before = serde_json::to_value(&latest).unwrap();
+        assert!(validate_switch_target(&latest, &target_id).is_err());
+        assert!(merge_account_switch(&mut latest, &target_id, |_| panic!("提交了已删除档位")).is_err());
+        assert_eq!(serde_json::to_value(&latest).unwrap(), before);
+    }
 }

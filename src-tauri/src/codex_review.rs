@@ -220,6 +220,8 @@ fn normalize_setting(key: &str, value: &Value) -> Option<Value> {
                 | "defaultDiffMode"
                 | "executionSandbox"
                 | "executionNetworkAccess"
+                | "reuseThread"
+                | "ephemeralThreads"
                 | "waitSeconds"
                 | "maxHistoryEntries"
                 | "enableHistoryLog"
@@ -252,9 +254,11 @@ fn normalize_setting(key: &str, value: &Value) -> Option<Value> {
             .as_f64()
             .filter(|value| value.is_finite() && (20.0..=5000.0).contains(value))
             .map(|_| value.clone()),
-        "executionNetworkAccess" | "enableHistoryLog" | "allowProjectPolicyOverrides" => {
-            value.as_bool().map(Value::from)
-        }
+        "executionNetworkAccess"
+        | "reuseThread"
+        | "ephemeralThreads"
+        | "enableHistoryLog"
+        | "allowProjectPolicyOverrides" => value.as_bool().map(Value::from),
         "ignorePaths" => {
             let items = value
                 .as_array()?
@@ -272,6 +276,8 @@ fn normalize_setting(key: &str, value: &Value) -> Option<Value> {
 const SETTINGS_KEYS: &[&str] = &[
     "executionSandbox",
     "executionNetworkAccess",
+    "reuseThread",
+    "ephemeralThreads",
     "defaultModel",
     "apiBaseUrl",
     "defaultExecutionEffort",
@@ -485,6 +491,29 @@ pub(crate) enum Category {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct HistoryUsage {
+    #[serde(default)]
+    calls: u64,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    uncached_input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    cache_write_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    reasoning_output_tokens: u64,
+    #[serde(default)]
+    total_tokens: u64,
+    #[serde(default)]
+    cache_hit_rate: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HistoryEntry {
     timestamp: String,
     job_id: String,
@@ -499,6 +528,8 @@ struct HistoryEntry {
     duration_ms: Option<u64>,
     summary: Option<String>,
     error: Option<String>,
+    #[serde(default)]
+    usage: Option<HistoryUsage>,
 }
 
 impl HistoryEntry {

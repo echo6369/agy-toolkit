@@ -4,22 +4,37 @@ use crate::models::{CustomOpenApp, EnhancementConfig};
 use crate::translate;
 use crate::usage::{self, LiveMetrics, TurnProgress};
 use crate::watchdog_monitor::{self, PageWatchdogReport, StallAlert, WatchdogMonitorSnapshot};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{connect, Message};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::{Message, WebSocket};
 
 /// 内置 4,557 条 Antigravity 宿主完整中文词典（覆盖设置页、侧边栏、弹窗、按钮等）
 const ZH_CN_DICT_JSON: &str = include_str!("zh_cn_dict.json");
 /// 注入到 Antigravity 页面的文件右键「打开方式 / 资源管理器」菜单模块
+const WATCHDOG_HANDOFF_JS: &str = include_str!("watchdog_handoff.js");
 const QUICK_PHRASES_JS: &str = include_str!("quick_phrases.js");
 const FILE_CONTEXT_MENU_JS: &str = include_str!("file_context_menu.js");
+const FILE_CONTEXT_METADATA_JS: &str = include_str!("file_context_metadata.js");
+const CHRISTMAS_THEME_JS: &str = include_str!("christmas_theme.js");
+const CHRISTMAS_THEME_VER: &str = "xmas-prism-v16";
+pub static CONFIG_VERSION: AtomicU64 = AtomicU64::new(1);
+static HOST_EXITING: AtomicBool = AtomicBool::new(false);
+const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(700);
+const CDP_EVAL_TIMEOUT: Duration = Duration::from_secs(2);
+const HOST_OFFLINE_TIMEOUT: Duration = Duration::from_millis(1800);
+
+fn host_session_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
 
 #[derive(Debug, Deserialize)]
 struct CdpTarget {
@@ -47,23 +62,26 @@ pub fn read_cdp_port() -> Option<u16> {
 
 /// 从 Antigravity 页面 URL（如 https://127.0.0.1:51181/c/<uuid>?project=...）提取 conversationId
 pub fn extract_conv_id_from_url(url: &str) -> Option<String> {
-    let marker = "/c/";
-    let idx = url.find(marker)?;
-    let rest = &url[idx + marker.len()..];
-    let cid = rest.split(['?', '#', '/']).next()?.trim();
-    if cid.len() >= 8 {
-        Some(cid.to_string())
-    } else {
-        None
-    }
+    let path = url.split(['?', '#']).next()?;
+    let cid = path.split_once("/c/")?.1.split('/').next()?;
+    (cid.len() >= 8
+        && cid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| cid.to_string())
 }
 
 /// 查找本地 Antigravity Hub 页面的完整目标信息（标题、URL、WebSocket 地址）
 pub fn find_hub_pages() -> Result<(u16, Vec<HubPage>), String> {
     let port = read_cdp_port().ok_or_else(|| "未检测到 Antigravity DevToolsActivePort".to_string())?;
+    verify_cdp_port_owner(port, None)?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let targets: Vec<CdpTarget> = ureq::get(&list_url)
-        .timeout(std::time::Duration::from_millis(700))
+    let targets: Vec<CdpTarget> = ureq::AgentBuilder::new()
+        .timeout_connect(CDP_DISCOVERY_TIMEOUT)
+        .redirects(0)
+        .build()
+        .get(&list_url)
+        .timeout(CDP_DISCOVERY_TIMEOUT)
         .call()
         .map_err(|e| format!("连接本地 CDP 端口 {port} 失败: {e}"))?
         .into_json()
@@ -79,10 +97,15 @@ pub fn find_hub_pages() -> Result<(u16, Vec<HubPage>), String> {
                     .unwrap_or(false)
         })
         .filter_map(|t| {
+            let ws_url = t.ws_url?;
+            let (_, addr) = validate_loopback_cdp_ws(&ws_url).ok()?;
+            if addr != SocketAddr::from((Ipv4Addr::LOCALHOST, port)) {
+                return None;
+            }
             Some(HubPage {
                 title: t.title.unwrap_or_default(),
                 url: t.url.unwrap_or_default(),
-                ws_url: t.ws_url?,
+                ws_url,
             })
         })
         .collect();
@@ -99,9 +122,206 @@ pub fn find_hub_ws_urls() -> Result<(u16, Vec<String>), String> {
     Ok((port, pages.into_iter().map(|p| p.ws_url).collect()))
 }
 
+#[cfg(windows)]
+fn verify_cdp_port_owner(port: u16, client_port: Option<u16>) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
+        TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+
+    let denied = || format!("无法确认 CDP 端口 {port} 归当前用户的 Antigravity.exe 所有");
+    let mut size = 0;
+    let table_class = if client_port.is_some() {
+        TCP_TABLE_OWNER_PID_CONNECTIONS
+    } else {
+        TCP_TABLE_OWNER_PID_LISTENER
+    };
+    let query = |table, size: &mut u32| unsafe {
+        GetExtendedTcpTable(table, size, false, u32::from(AF_INET.0), table_class, 0)
+    };
+    if query(None, &mut size) != ERROR_INSUFFICIENT_BUFFER.0 {
+        return Err(denied());
+    }
+    // 原生表以 DWORD 行数开头，后接对齐的 MIB_TCPROW_OWNER_PID 数组；系统连接数动态增长时允许少量重试。
+    let mut table = Vec::new();
+    let mut queried = false;
+    for _ in 0..4 {
+        let alloc_bytes = (size as usize).saturating_add(1024);
+        size = u32::try_from(alloc_bytes).unwrap_or(u32::MAX);
+        table.resize(alloc_bytes.div_ceil(std::mem::size_of::<u32>()), 0u32);
+        let status = query(Some(table.as_mut_ptr().cast()), &mut size);
+        if status == NO_ERROR.0 {
+            queried = true;
+            break;
+        }
+        if status != ERROR_INSUFFICIENT_BUFFER.0 {
+            return Err(denied());
+        }
+    }
+    if !queried || table.is_empty() {
+        return Err(denied());
+    }
+    let count = table[0] as usize;
+    let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows = table
+        .len()
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_sub(4)
+        / row_size;
+    if count > max_rows {
+        return Err(denied());
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts(table.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count)
+    };
+    let my_pids = crate::accounts::list_my_agy_pids();
+    let mut found = false;
+    for row in rows {
+        let address = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+        if u16::from_be(row.dwLocalPort as u16) == port
+            && match client_port {
+                None => address == Ipv4Addr::LOCALHOST || address.is_unspecified(),
+                Some(client_port) => {
+                    address == Ipv4Addr::LOCALHOST
+                        && Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()) == Ipv4Addr::LOCALHOST
+                        && u16::from_be(row.dwRemotePort as u16) == client_port
+                        && row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
+                }
+            }
+        {
+            if !my_pids.contains(&row.dwOwningPid) {
+                return Err(denied());
+            }
+            found = true;
+        }
+    }
+    found.then_some(()).ok_or_else(denied)
+}
+
+#[cfg(not(windows))]
+fn verify_cdp_port_owner(_: u16, _: Option<u16>) -> Result<(), String> {
+    Err("当前仅支持在 Windows 核验本地 CDP 端口归属".to_string())
+}
+
+fn remaining_cdp_time(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(ErrorKind::TimedOut, "CDP 操作超时"));
+    }
+    Ok(remaining)
+}
+
+// 握手和 WS 帧都可能分多次读写，每次使用同一个截止时间，避免持续收到零碎数据而无限延期。
+struct CdpDeadlineStream {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for CdpDeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.set_read_timeout(Some(remaining_cdp_time(self.deadline)?))?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for CdpDeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.set_write_timeout(Some(remaining_cdp_time(self.deadline)?))?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 fn eval_cdp(ws_url: &str, expression: &str) -> Result<serde_json::Value, String> {
-    let (mut socket, _) =
-        connect(ws_url).map_err(|e| format!("WebSocket 连接本地 CDP 失败: {e}"))?;
+    if HOST_EXITING.load(Ordering::SeqCst) {
+        return Err("AgyToolkit 正在退出".to_string());
+    }
+    eval_cdp_until(ws_url, expression, Instant::now() + CDP_EVAL_TIMEOUT)
+}
+
+fn eval_cdp_until(
+    ws_url: &str,
+    expression: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, String> {
+    eval_cdp_versioned_until(ws_url, expression, deadline, None)
+}
+
+fn validate_loopback_cdp_ws(
+    ws_url: &str,
+) -> Result<(tungstenite::handshake::client::Request, SocketAddr), String> {
+    let request = ws_url
+        .into_client_request()
+        .map_err(|e| format!("CDP 地址无效: {e}"))?;
+    let uri = request.uri();
+    // DevToolsActivePort 返回本机明文 WS 地址，直接连接回环 IP，避免不受截止时间约束的 DNS 查询。
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    } else {
+        host.parse::<IpAddr>().ok().filter(IpAddr::is_loopback)
+    };
+    let ip = ip
+        .filter(|_| uri.scheme_str() == Some("ws"))
+        .ok_or_else(|| "CDP 地址必须使用本机 ws 回环端点".to_string())?;
+    let addr = SocketAddr::new(ip, uri.port_u16().unwrap_or(80));
+    if uri.authority().is_some_and(|authority| authority.as_str().contains('@')) || addr.port() == 0 {
+        return Err("CDP 地址的主机或端口无效".to_string());
+    }
+    Ok((request, addr))
+}
+
+fn connect_cdp(
+    ws_url: &str,
+    deadline: Instant,
+    verified_port: Option<u16>,
+) -> Result<WebSocket<CdpDeadlineStream>, String> {
+    let (request, addr) = validate_loopback_cdp_ws(ws_url)?;
+    if let Some(port) = verified_port {
+        if addr != SocketAddr::from((Ipv4Addr::LOCALHOST, port)) {
+            return Err("CDP 地址与已发现的本机端口不一致".to_string());
+        }
+        verify_cdp_port_owner(port, None)?;
+    }
+    let remaining = remaining_cdp_time(deadline).map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect_timeout(&addr, remaining)
+        .map_err(|e| format!("连接本地 CDP 失败: {e}"))?;
+    if let Some(port) = verified_port {
+        let client_port = tcp.local_addr().map_err(|e| e.to_string())?.port();
+        // 校验已建立连接的服务端 PID，防止监听端口在发现与连接之间被替换。
+        verify_cdp_port_owner(port, Some(client_port))?;
+    }
+    tungstenite::client(request, CdpDeadlineStream { tcp, deadline })
+        .map(|(socket, _)| socket)
+        .map_err(|e| format!("WebSocket 握手失败: {e}"))
+}
+
+fn config_is_current(version: u64) -> bool {
+    CONFIG_VERSION.load(Ordering::SeqCst) == version
+}
+
+fn eval_cdp_config(ws_url: &str, expression: &str, version: u64) -> Result<serde_json::Value, String> {
+    if HOST_EXITING.load(Ordering::SeqCst) || !config_is_current(version) {
+        return Err("增强配置快照已失效".to_string());
+    }
+    eval_cdp_versioned_until(ws_url, expression, Instant::now() + CDP_EVAL_TIMEOUT, Some(version))
+}
+
+fn eval_cdp_versioned_until(
+    ws_url: &str,
+    expression: &str,
+    deadline: Instant,
+    version: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let mut socket = connect_cdp(ws_url, deadline, None)?;
+    if version.is_some_and(|version| !config_is_current(version)) {
+        return Err("增强配置快照已失效".to_string());
+    }
     let payload = json!({
         "id": 1,
         "method": "Runtime.evaluate",
@@ -121,24 +341,67 @@ fn eval_cdp(ws_url: &str, expression: &str) -> Result<serde_json::Value, String>
         if let Message::Text(txt) = msg {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 if v.get("id").and_then(|x| x.as_i64()) == Some(1) {
-                    let _ = socket.close(None);
+                    if let Some(error) = v.get("error") {
+                        return Err(format!("CDP 返回错误: {error}"));
+                    }
+                    if let Some(exception) = v.pointer("/result/exceptionDetails") {
+                        return Err(format!("CDP 脚本执行异常: {exception}"));
+                    }
                     return Ok(v);
                 }
             }
         }
     }
-    let _ = socket.close(None);
     Err("等待 CDP 响应超时".to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageEnhancementConfig<'a> {
+    localize_zh: bool,
+    translate_thought_zh: bool,
+    show_metrics_bar: bool,
+    watchdog_enabled: bool,
+    watchdog_new_chat: bool,
+    watchdog_idle_sec: u32,
+    watchdog_countdown_sec: u32,
+    watchdog_max_retries_per_task: u32,
+    quick_phrases_enabled: bool,
+    quick_phrases: &'a [String],
+    config_version: u64,
+}
+
+impl<'a> PageEnhancementConfig<'a> {
+    fn new(cfg: &'a EnhancementConfig, config_version: u64) -> Self {
+        Self {
+            localize_zh: cfg.localize_zh,
+            translate_thought_zh: cfg.translate_thought_zh,
+            show_metrics_bar: cfg.show_metrics_bar,
+            watchdog_enabled: cfg.watchdog_enabled,
+            watchdog_new_chat: cfg.watchdog_new_chat,
+            watchdog_idle_sec: cfg.watchdog_idle_sec,
+            watchdog_countdown_sec: cfg.watchdog_countdown_sec,
+            watchdog_max_retries_per_task: cfg.watchdog_max_retries_per_task,
+            quick_phrases_enabled: cfg.quick_phrases_enabled,
+            quick_phrases: &cfg.quick_phrases,
+            config_version,
+        }
+    }
 }
 
 /// 生成统一注入脚本：精准汉化 + 本地实时状态指标 + 多会话独立计时防卡死 Watchdog（含侧栏卡顿提醒与恢复前目标强校验）
 fn build_unified_inject_js(
     cfg: &EnhancementConfig,
+    version: u64,
     metrics: Option<&LiveMetrics>,
     turn_progress: Option<&TurnProgress>,
     monitor_snapshot: Option<&WatchdogMonitorSnapshot>,
+    conversation_id: Option<&str>,
 ) -> String {
-    let cfg_json = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".to_string());
+    let workspace = conversation_id.filter(|_| cfg.watchdog_enabled && cfg.watchdog_new_chat)
+        .and_then(usage::watchdog_workspace).unwrap_or(serde_json::Value::Null);
+    let cfg_json = serde_json::to_string(&PageEnhancementConfig::new(cfg, version)).unwrap_or_else(|_| "{}".to_string());
+    let host_session = host_session_id();
     let metrics_json = metrics
         .and_then(|m| serde_json::to_string(m).ok())
         .unwrap_or_else(|| "null".to_string());
@@ -149,15 +412,21 @@ fn build_unified_inject_js(
         .and_then(|m| serde_json::to_string(m).ok())
         .unwrap_or_else(|| "null".to_string());
     format!(
-        r#"(() => {{
+        r##"(() => {{
+  const HOST_SESSION = '{host_session}';
+  if (window.__agyToolkitOfflineHost === HOST_SESSION) return 'OFFLINE';
   const CFG = {cfg_json};
-  ({QUICK_PHRASES_JS})(CFG.quickPhrasesEnabled ? CFG.quickPhrases : [], CFG.localizeZh || navigator.language.startsWith("zh"));
+  const previousHost = window.__agyToolkitHostSession;
+  window.__agyToolkitHostSession = HOST_SESSION;
+  function syncQuickPhrases(cfg) {{
+    ({QUICK_PHRASES_JS})(cfg.quickPhrasesEnabled ? cfg.quickPhrases : [], cfg.localizeZh || navigator.language.startsWith("zh"));
+  }}
   const METRICS = {metrics_json};
   const TURN_PROGRESS = {turn_progress_json};
   const MONITOR = {monitor_json};
-  const KEY = '__agyToolkitInjectV16';
+  const KEY = '__agyToolkitInjectV24';
   const OWNER_KEY = '__AGY_WATCHDOG_OWNER__';
-  const WATCHDOG_VER = 'v16';
+  const WATCHDOG_VER = 'v27';
   const INSTANCE_ID = WATCHDOG_VER + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
 
   // 统一接管协议：工具箱接管页面时主动销毁独立版 watchdog.js 及任意其他版本工具箱实例，杜绝双守护/双胶囊
@@ -184,22 +453,27 @@ fn build_unified_inject_js(
   suppressOtherWatchdogs();
 
   // 关键：热更新分支必须置于最前，绝不在心跳时误删自己的 <style> 与悬浮卡！
-  if (window[KEY] && typeof window[KEY].updateConfig === 'function') {{
-    window[KEY].updateConfig(CFG, METRICS, TURN_PROGRESS, MONITOR);
+  if (previousHost === HOST_SESSION && window[KEY]?.version === WATCHDOG_VER && typeof window[KEY].updateConfig === 'function') {{
+    window[KEY].updateConfig(CFG, METRICS, TURN_PROGRESS, MONITOR, {workspace});
     return window[KEY].getLastEvent ? (window[KEY].getLastEvent() || 'UPDATED') : 'UPDATED';
   }}
+  window[KEY]?.destroy?.();
 
   // 首次挂载 V11 时清理所有旧 DOM 与样式残影（动态覆盖全版本）
   document.querySelectorAll('#agy-toolkit-hud, #agy-toolkit-footer-metrics, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, style[id^="agy-toolkit-v"]').forEach(el => el.remove());
 
   const MAX_TOOL_PAUSE_SEC = 600;
+  const HOST_BRIDGE_OFFLINE_MS = 18000;
+  let lastHostBridgeAt = Date.now();
   const state = {{
     cfg: CFG,
+    workspace: {workspace},
     metrics: METRICS,
     monitor: MONITOR,
     convStates: Object.create(null),
     dismissedAlerts: Object.create(null),
     localPaused: false,
+    lastConfigVersion: CFG.configVersion,
     lastRemoteWatchdogEnabled: !!CFG.watchdogEnabled,
     recoveryToken: 0,
     running: false,
@@ -218,8 +492,14 @@ fn build_unified_inject_js(
   }};
 
   function getCurrentConvId() {{
-    const m = /\/c\/([a-zA-Z0-9_-]+)/.exec(location.pathname || '');
+    const m = /\/c\/([a-zA-Z0-9_-]{{8,}})(?:\/|$)/.exec(location.pathname || '');
     return m ? m[1] : '';
+  }}
+
+  function getCurrentMetrics() {{
+    const cid = getCurrentConvId();
+    const metrics = state.metrics;
+    return cid && metrics?.conversationId === cid ? metrics : null;
   }}
 
   function getOrCreateConvState(cid) {{
@@ -235,6 +515,7 @@ fn build_unified_inject_js(
         lastBackendProgressAt: 0,
         taskRetryCount: 0,
         circuitBroken: false,
+        handoffRetryTurn: null,
         turnProgress: null,
         timerResetSeq: 0,
         retryBtnCooldownUntil: 0,
@@ -272,6 +553,7 @@ fn build_unified_inject_js(
     cs.expectAutoTurnFromIdx = -1;
     if (!isExpectedAutoContinue) {{
       cs.taskRetryCount = 0;
+      cs.handoffRetryTurn = null;
       cs.circuitBroken = false;
     }}
   }}
@@ -368,12 +650,26 @@ fn build_unified_inject_js(
     }}
   }}
 
+  function isHostBridgeOnline() {{
+    return lastHostBridgeAt !== null && Date.now() - lastHostBridgeAt < HOST_BRIDGE_OFFLINE_MS;
+  }}
+
+  function revokeWatchdogHost() {{
+    if (lastHostBridgeAt === null) return;
+    lastHostBridgeAt = null;
+    if (window[OWNER_KEY]?.instanceId === INSTANCE_ID) {{
+      delete window[OWNER_KEY];
+      window.__AGY_TOOLKIT_ACTIVE__ = false;
+    }}
+    cancelCountdown(false);
+  }}
+
   function isWatchdogActive() {{
-    return Boolean(state.cfg.watchdogEnabled && !state.localPaused && !state.destroyed);
+    return Boolean(state.cfg.watchdogEnabled && !state.localPaused && !state.destroyed && isHostBridgeOnline());
   }}
 
   function claimToolkitOwner() {{
-    if (state.destroyed) return;
+    if (state.destroyed || !isHostBridgeOnline()) return;
     suppressOtherWatchdogs();
     window[OWNER_KEY] = {{
       owner: 'toolkit',
@@ -465,6 +761,8 @@ fn build_unified_inject_js(
   }};
   const origTextMap = new WeakMap();
   const translatedNodes = new Set();
+  const origPlaceholderMap = new WeakMap();
+  const translatedPlaceholders = new Set();
 
   function getZhDict() {{
     return (window.__agyToolkitZhDict && typeof window.__agyToolkitZhDict === 'object')
@@ -507,11 +805,18 @@ fn build_unified_inject_js(
       }}
       translatedNodes.delete(node);
     }}
+    for (const el of Array.from(translatedPlaceholders)) {{
+      if (el && el.isConnected && origPlaceholderMap.has(el)) {{
+        const orig = origPlaceholderMap.get(el);
+        if (el.getAttribute('placeholder') !== orig) el.setAttribute('placeholder', orig);
+      }}
+      translatedPlaceholders.delete(el);
+    }}
   }}
 
   function applyLocalization() {{
     if (!state.cfg.localizeZh) {{
-      if (translatedNodes.size > 0) restoreAllLocalization();
+      if (translatedNodes.size > 0 || translatedPlaceholders.size > 0) restoreAllLocalization();
       return;
     }}
     const dict = getZhDict();
@@ -532,6 +837,22 @@ fn build_unified_inject_js(
         if (!origTextMap.has(node)) origTextMap.set(node, curVal);
         node.nodeValue = curVal.replace(raw, hit);
         translatedNodes.add(node);
+      }}
+    }}
+    // 精准翻译设置搜索框等 UI 输入框 placeholder（跳过聊天区与受保护节点，关闭汉化时无损还原）
+    for (const el of document.querySelectorAll('input[placeholder], textarea[placeholder]')) {{
+      if (!el || isProtectedNode(el) || isInsideChatMessageBody(el)) continue;
+      const curPh = el.getAttribute('placeholder') || '';
+      const rawPh = curPh.trim();
+      if (!rawPh || rawPh.length > 185) continue;
+      if (/^[\u4e00-\u9fff0-9\s·.,，。：:()（）/\-]+$/.test(rawPh)) continue;
+      const hit = Object.prototype.hasOwnProperty.call(dict, rawPh)
+        ? dict[rawPh]
+        : translateDynamicUiText(rawPh);
+      if (hit && hit !== rawPh) {{
+        if (!origPlaceholderMap.has(el)) origPlaceholderMap.set(el, curPh);
+        el.setAttribute('placeholder', curPh.replace(rawPh, hit));
+        translatedPlaceholders.add(el);
       }}
     }}
   }}
@@ -556,6 +877,11 @@ fn build_unified_inject_js(
 
   const pendingThoughtQueue = new Map(); // paraSig -> paraText
   const inflightThoughts = new Map();    // paraSig -> startedAt
+  const thoughtErrors = new Map();       // paraSig -> {{ msg, at }}
+  const THOUGHT_ERROR_COOLDOWN_MS = 45000;
+  const METRICS_HOST_OFFLINE_MS = 12000;
+  let lastThoughtBridgeAt = Date.now();
+  let lastMetricsSyncAt = Date.now();
   const tailStability = new WeakMap();   // panel -> {{ text, since }}
   const thoughtShowRaw = new WeakMap();  // panel -> boolean
 
@@ -670,7 +996,7 @@ fn build_unified_inject_js(
     }}
   }}
 
-  function fillFormattedParagraph(pEl, text, isPending) {{
+  function fillFormattedParagraph(pEl, text, tagMode, errMsg) {{
     pEl.replaceChildren();
     const segs = text.split(/(`[^`\n]{{1,120}}`)/g);
     for (const seg of segs) {{
@@ -684,10 +1010,16 @@ fn build_unified_inject_js(
         pEl.appendChild(document.createTextNode(seg));
       }}
     }}
-    if (isPending) {{
+    if (tagMode === 'pending') {{
       const tag = document.createElement('span');
       tag.className = 'agyt-thought-pending-tag';
       tag.textContent = '翻译中…';
+      pEl.appendChild(tag);
+    }} else if (tagMode === 'error') {{
+      const tag = document.createElement('span');
+      tag.className = 'agyt-thought-error-tag';
+      tag.textContent = '翻译失败';
+      if (errMsg) tag.title = errMsg;
       pEl.appendChild(tag);
     }}
   }}
@@ -702,9 +1034,26 @@ fn build_unified_inject_js(
       bar.className = 'agyt-thought-bar';
       const status = document.createElement('span');
       status.className = 'agyt-thought-status';
+      const actions = document.createElement('span');
+      actions.className = 'agyt-thought-actions';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'agyt-thought-toggle agyt-thought-retry';
+      retryBtn.textContent = '重试翻译';
+      retryBtn.addEventListener('click', (e) => {{
+        e.preventDefault();
+        e.stopPropagation();
+        const curItems = extractThoughtParagraphs(panel);
+        for (const raw of curItems) {{
+          const sig = hashThoughtText(raw);
+          thoughtErrors.delete(sig);
+          inflightThoughts.delete(sig);
+        }}
+        scanThoughtPanels();
+      }});
       const toggle = document.createElement('button');
       toggle.type = 'button';
-      toggle.className = 'agyt-thought-toggle';
+      toggle.className = 'agyt-thought-toggle agyt-thought-raw-toggle';
       toggle.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -712,7 +1061,8 @@ fn build_unified_inject_js(
         thoughtShowRaw.set(panel, !curRaw);
         scanThoughtPanels();
       }});
-      bar.append(status, toggle);
+      actions.append(retryBtn, toggle);
+      bar.append(status, actions);
       const body = document.createElement('div');
       body.className = 'agyt-thought-body';
       ov.append(bar, body);
@@ -720,21 +1070,32 @@ fn build_unified_inject_js(
     }}
 
     const statusEl = ov.querySelector('.agyt-thought-status');
-    const toggleEl = ov.querySelector('.agyt-thought-toggle');
+    const retryEl = ov.querySelector('.agyt-thought-retry');
+    const toggleEl = ov.querySelector('.agyt-thought-raw-toggle');
     const bodyEl = ov.querySelector('.agyt-thought-body');
     const showingRaw = !!thoughtShowRaw.get(panel);
 
     let totalEng = 0;
     let translatedEng = 0;
+    let failedEng = 0;
+    let firstErrMsg = '';
     for (const it of items) {{
       if (it.needsZh) {{
         totalEng++;
-        if (it.zh) translatedEng++;
+        if (it.zh) {{
+          translatedEng++;
+        }} else if (it.err) {{
+          failedEng++;
+          if (!firstErrMsg) firstErrMsg = it.err;
+        }}
       }}
     }}
+    const pendingEng = Math.max(0, totalEng - translatedEng - failedEng);
+    const bridgeOffline = lastThoughtBridgeAt === null || (Date.now() - lastThoughtBridgeAt) > HOST_BRIDGE_OFFLINE_MS;
 
     if (showingRaw) {{
       statusEl.textContent = '思考过程 · 英文原文';
+      retryEl.style.display = 'none';
       toggleEl.style.display = 'inline-flex';
       toggleEl.textContent = '返回中文';
       bodyEl.style.display = 'none';
@@ -744,17 +1105,39 @@ fn build_unified_inject_js(
 
     // 尚未译出任何一段时，先保持原文可见并仅展示状态条；一旦任意段落译出，立即逐段锁定中文显示，新段落增量追加绝不闪烁
     if (translatedEng === 0) {{
-      statusEl.textContent = '正在翻译思考过程…';
+      if (failedEng > 0 && pendingEng === 0) {{
+        const shortErr = firstErrMsg.length > 36 ? (firstErrMsg.slice(0, 36) + '…') : firstErrMsg;
+        statusEl.textContent = '思考过程翻译失败：' + (shortErr || '服务暂不可用');
+        statusEl.title = firstErrMsg || '';
+        retryEl.style.display = 'inline-flex';
+      }} else if (bridgeOffline) {{
+        statusEl.textContent = '工具箱后台未连接，打开 AgyToolkit 后自动翻译';
+        statusEl.title = '';
+        retryEl.style.display = 'none';
+      }} else {{
+        statusEl.textContent = '正在翻译思考过程…';
+        statusEl.title = '';
+        retryEl.style.display = 'none';
+      }}
       toggleEl.style.display = 'none';
       bodyEl.style.display = 'none';
       setPanelNativeChildrenHidden(panel, false);
       return;
     }}
 
-    statusEl.textContent =
-      translatedEng < totalEng
-        ? ('思考过程 · 已译 ' + translatedEng + '/' + totalEng + ' 段，新段落翻译中…')
-        : '思考过程 · 中文译文';
+    statusEl.title = firstErrMsg || '';
+    if (failedEng > 0 && pendingEng === 0) {{
+      statusEl.textContent = '思考过程 · 已译 ' + translatedEng + '/' + totalEng + ' 段，' + failedEng + ' 段翻译失败';
+      retryEl.style.display = 'inline-flex';
+    }} else if (translatedEng < totalEng) {{
+      statusEl.textContent = bridgeOffline
+        ? ('思考过程 · 已译 ' + translatedEng + '/' + totalEng + ' 段（后台未连接）')
+        : ('思考过程 · 已译 ' + translatedEng + '/' + totalEng + ' 段，新段落翻译中…');
+      retryEl.style.display = failedEng > 0 ? 'inline-flex' : 'none';
+    }} else {{
+      statusEl.textContent = '思考过程 · 中文译文';
+      retryEl.style.display = 'none';
+    }}
     toggleEl.style.display = 'inline-flex';
     toggleEl.textContent = '查看原文';
     bodyEl.style.display = 'block';
@@ -763,7 +1146,7 @@ fn build_unified_inject_js(
     // 逐段增量复用 DOM 节点：已翻译段落的 <p> 节点完全不动，阅读/划选零中断
     for (let i = 0; i < items.length; i++) {{
       const it = items[i];
-      const desiredState = it.zh ? 'zh' : (it.needsZh ? 'pending' : 'raw');
+      const desiredState = it.zh ? 'zh' : (it.needsZh ? (it.err ? 'error' : 'pending') : 'raw');
       const desiredSig = it.sig + ':' + desiredState;
       let pEl = bodyEl.children[i];
       if (!pEl) {{
@@ -773,8 +1156,8 @@ fn build_unified_inject_js(
       }}
       if (pEl.getAttribute('data-agyt-psig') !== desiredSig) {{
         pEl.setAttribute('data-agyt-psig', desiredSig);
-        pEl.classList.toggle('is-pending', desiredState === 'pending');
-        fillFormattedParagraph(pEl, it.zh || it.raw, desiredState === 'pending');
+        pEl.classList.toggle('is-pending', desiredState === 'pending' || desiredState === 'error');
+        fillFormattedParagraph(pEl, it.zh || it.raw, desiredState, it.err);
       }}
     }}
     while (bodyEl.children.length > items.length) {{
@@ -789,6 +1172,7 @@ fn build_unified_inject_js(
       ov.remove();
     }});
     pendingThoughtQueue.clear();
+    thoughtErrors.clear();
   }}
 
   function scanThoughtPanels() {{
@@ -797,9 +1181,12 @@ fn build_unified_inject_js(
       return;
     }}
     const now = Date.now();
-    // 清理超时的 inflight 记录
+    // 清理超时的 inflight 与过期失败冷却记录
     for (const [sig, ts] of inflightThoughts.entries()) {{
       if (now - ts > 30000) inflightThoughts.delete(sig);
+    }}
+    for (const [sig, rec] of thoughtErrors.entries()) {{
+      if (now - rec.at > THOUGHT_ERROR_COOLDOWN_MS) thoughtErrors.delete(sig);
     }}
     const triggers = document.querySelectorAll('button[data-testid="thinking-collapsible-trigger"]');
     for (const btn of triggers) {{
@@ -815,11 +1202,12 @@ fn build_unified_inject_js(
         if (needsZh) hasAnyEnglish = true;
         const sig = hashThoughtText(raw);
         const zh = needsZh ? (thoughtCache.get(sig) || '') : '';
-        return {{ raw, sig, needsZh, zh }};
+        const errRec = (needsZh && !zh) ? thoughtErrors.get(sig) : null;
+        return {{ raw, sig, needsZh, zh, err: errRec ? errRec.msg : '' }};
       }});
       if (!hasAnyEnglish) continue;
 
-      // 只对尚未命中缓存的新段落排队翻译；已完成的前置段落立刻入队，末尾流式段落等待 650ms 稳定后入队
+      // 只对尚未命中缓存且未处于错误冷却期的新段落排队翻译；已完成的前置段落立刻入队，末尾流式段落等待 650ms 稳定后入队
       const lastIdx = items.length - 1;
       const tailText = items[lastIdx].raw;
       let stab = tailStability.get(panel);
@@ -831,7 +1219,7 @@ fn build_unified_inject_js(
 
       for (let i = 0; i < items.length; i++) {{
         const it = items[i];
-        if (!it.needsZh || it.zh) continue;
+        if (!it.needsZh || it.zh || it.err) continue;
         if (i === lastIdx && !tailStable) continue;
         if (!inflightThoughts.has(it.sig) && !pendingThoughtQueue.has(it.sig)) {{
           pendingThoughtQueue.set(it.sig, it.raw.slice(0, 4000));
@@ -863,6 +1251,12 @@ fn build_unified_inject_js(
       margin-bottom: 6px;
       font-size: 11px;
       color: rgba(164, 174, 194, 0.78);
+    }}
+    .agyt-thought-actions {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
     }}
     .agyt-thought-toggle {{
       display: inline-flex;
@@ -901,6 +1295,18 @@ fn build_unified_inject_js(
       color: rgba(125, 211, 252, 0.9);
       background: rgba(56, 189, 248, 0.12);
       border: 1px solid rgba(56, 189, 248, 0.25);
+      vertical-align: middle;
+    }}
+    .agyt-thought-error-tag {{
+      display: inline-block;
+      margin-left: 6px;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      line-height: 1.5;
+      color: rgba(252, 165, 165, 0.95);
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.3);
       vertical-align: middle;
     }}
     .agyt-thought-p:last-child {{
@@ -971,6 +1377,13 @@ fn build_unified_inject_js(
     .agyt-wd {{
       cursor: pointer;
     }}
+    .agyt-metrics {{
+      cursor: pointer;
+    }}
+    .agyt-metrics.is-pinned {{
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.24);
+    }}
     .agyt-wd.is-paused {{
       opacity: 0.56;
     }}
@@ -1033,6 +1446,9 @@ fn build_unified_inject_js(
     #agy-toolkit-popover.show {{
       opacity: 1;
       transform: translateY(0);
+    }}
+    #agy-toolkit-popover.is-pinned {{
+      pointer-events: auto;
     }}
     .agyt-pop-head {{
       display: flex;
@@ -1111,8 +1527,78 @@ fn build_unified_inject_js(
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       font-size: 10.5px;
       color: rgba(164, 172, 190, 0.82);
+    }}
+    .agyt-pop-foot-actions {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }}
+    .agyt-pop-wd-btn {{
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.16);
+      color: #fde68a;
+      font-size: 10px;
+      line-height: 1.3;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }}
+    .agyt-pop-wd-btn:hover {{
+      background: rgba(245, 158, 11, 0.28);
+    }}
+    .agyt-pop-switch {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: rgba(214, 222, 236, 0.9);
+      font-size: 10px;
+      line-height: 1.2;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+    }}
+    .agyt-pop-switch:hover {{
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.22);
+    }}
+    .agyt-pop-switch-track {{
+      position: relative;
+      width: 24px;
+      height: 13px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.32);
+      transition: background 0.18s ease;
+      flex-shrink: 0;
+    }}
+    .agyt-pop-switch-thumb {{
+      position: absolute;
+      top: 1.5px;
+      left: 1.5px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #e2e8f0;
+      transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }}
+    .agyt-pop-switch.is-on {{
+      border-color: rgba(52, 211, 153, 0.42);
+      background: rgba(52, 211, 153, 0.12);
+      color: #a7f3d0;
+    }}
+    .agyt-pop-switch.is-on .agyt-pop-switch-track {{
+      background: #10b981;
+    }}
+    .agyt-pop-switch.is-on .agyt-pop-switch-thumb {{
+      transform: translateX(11px);
+      background: #ffffff;
     }}
     .agyt-pop-sessions {{
       margin-top: 8px;
@@ -1219,16 +1705,35 @@ fn build_unified_inject_js(
   dock.id = DOCK_ID;
   dock.className = 'no-focus-agent-input';
 
-  // 2a. 实时遥测微胶囊（速度 · 缓存 · 上下文环形进度）
+  // 2a. 实时遥测微胶囊（守护状态点 · 速度 · 缓存 · 上下文环形进度/雪景瓶）
   const metricsPill = document.createElement('div');
   metricsPill.className = 'agyt-pill agyt-metrics';
+  const metricsWdDot = document.createElement('span');
+  metricsWdDot.className = 'agyt-dot';
+  metricsWdDot.style.display = 'none';
+  const metricsEmpty = document.createElement('span');
+  metricsEmpty.className = 'agyt-chip';
+  metricsEmpty.textContent = '暂无用量数据';
 
   const tpsChip = document.createElement('span');
   tpsChip.className = 'agyt-chip';
-  const boltIcon = makeSvg(11, 11, '0 0 16 16', [
-    ['path', {{ d: 'M9.2 1.8L3.8 8.9h4.1l-1.1 5.3 5.4-7.1H8.1l1.1-5.3z', stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linejoin': 'round' }}],
-  ]);
-  boltIcon.style.opacity = '0.72';
+  tpsChip.setAttribute('data-agyt-tps-chip', '1');
+  const boltGradId = 'agyt-bolt-g-' + INSTANCE_ID;
+  const boltIcon = document.createElementNS(SVG_NS, 'svg');
+  boltIcon.setAttribute('width', '14');
+  boltIcon.setAttribute('height', '15');
+  boltIcon.setAttribute('viewBox', '0 0 20 22');
+  boltIcon.setAttribute('fill', 'none');
+  boltIcon.style.flexShrink = '0';
+  boltIcon.style.filter = 'drop-shadow(0 0 4px rgba(251, 191, 36, 0.42))';
+  boltIcon.innerHTML =
+    '<defs><linearGradient id="' + boltGradId + '" x1="5" y1="2" x2="15" y2="20" gradientUnits="userSpaceOnUse">' +
+    '<stop offset="0%" stop-color="#fffbeb"/><stop offset="42%" stop-color="#fde047"/><stop offset="100%" stop-color="#f59e0b"/>' +
+    '</linearGradient></defs>' +
+    '<circle cx="10.5" cy="11" r="6.8" fill="rgba(251, 191, 36, 0.14)"/>' +
+    '<path d="M11.8 2.2L4.9 11.4h4.7l-1.4 8.4 7.1-9.6h-4.7l1.2-8z" fill="url(#' + boltGradId + ')" stroke="rgba(255, 251, 235, 0.78)" stroke-width="0.75" stroke-linejoin="round"/>' +
+    '<path d="M10.4 5.1L7.2 9.8" stroke="rgba(255, 255, 255, 0.85)" stroke-width="0.9" stroke-linecap="round"/>' +
+    '<circle cx="15.4" cy="5.2" r="0.95" fill="#fef08a" opacity="0.9"/>';
   const tpsText = document.createElement('span');
   tpsChip.append(boltIcon, tpsText);
 
@@ -1237,12 +1742,24 @@ fn build_unified_inject_js(
 
   const cacheChip = document.createElement('span');
   cacheChip.className = 'agyt-chip';
-  const cacheIcon = makeSvg(11, 11, '0 0 16 16', [
-    ['path', {{ d: 'M8 2.2L2.4 5.2 8 8.2l5.6-3L8 2.2z', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linejoin': 'round' }}],
-    ['path', {{ d: 'M2.4 8.2L8 11.2l5.6-3', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }}],
-    ['path', {{ d: 'M2.4 11L8 14l5.6-3', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }}],
-  ]);
-  cacheIcon.style.opacity = '0.78';
+  cacheChip.setAttribute('data-agyt-cache-chip', '1');
+  const cacheGradId = 'agyt-cache-g-' + INSTANCE_ID;
+  const cacheIcon = document.createElementNS(SVG_NS, 'svg');
+  cacheIcon.setAttribute('width', '15');
+  cacheIcon.setAttribute('height', '15');
+  cacheIcon.setAttribute('viewBox', '0 0 22 22');
+  cacheIcon.setAttribute('fill', 'none');
+  cacheIcon.style.flexShrink = '0';
+  cacheIcon.style.filter = 'drop-shadow(0 0 4px rgba(52, 211, 153, 0.38))';
+  cacheIcon.innerHTML =
+    '<defs><linearGradient id="' + cacheGradId + '" x1="4" y1="3" x2="18" y2="14" gradientUnits="userSpaceOnUse">' +
+    '<stop offset="0%" stop-color="#d1fae5"/><stop offset="50%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/>' +
+    '</linearGradient></defs>' +
+    '<path d="M3.4 14.5L11 18.6l7.6-4.1-7.6-3.9-7.6 3.9z" fill="rgba(16, 185, 129, 0.34)" stroke="rgba(110, 231, 183, 0.55)" stroke-width="0.8" stroke-linejoin="round"/>' +
+    '<path d="M3.4 11.1L11 15.2l7.6-4.1-7.6-3.9-7.6 3.9z" fill="rgba(52, 211, 153, 0.54)" stroke="rgba(167, 243, 208, 0.72)" stroke-width="0.85" stroke-linejoin="round"/>' +
+    '<path d="M11 3.1L3.4 7.3 11 11.5l7.6-4.2L11 3.1z" fill="url(#' + cacheGradId + ')" stroke="rgba(236, 253, 245, 0.82)" stroke-width="0.85" stroke-linejoin="round"/>' +
+    '<path d="M6.4 7.1L11 4.6l3.2 1.8" stroke="rgba(255, 255, 255, 0.78)" stroke-width="0.85" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<circle cx="15.8" cy="5.1" r="0.85" fill="#ecfdf5" opacity="0.9"/>';
   const cacheText = document.createElement('span');
   cacheChip.append(cacheIcon, cacheText);
 
@@ -1251,18 +1768,20 @@ fn build_unified_inject_js(
 
   const ctxChip = document.createElement('span');
   ctxChip.className = 'agyt-chip';
+  ctxChip.setAttribute('data-agyt-ctx-chip', '1');
   const RING_R = 5;
   const RING_C = 2 * Math.PI * RING_R;
   const ringSvg = makeSvg(13, 13, '0 0 14 14', [
     ['circle', {{ cx: 7, cy: 7, r: RING_R, stroke: 'rgba(255,255,255,0.14)', 'stroke-width': '1.7' }}],
     ['circle', {{ cx: 7, cy: 7, r: RING_R, stroke: '#7dd3fc', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-dasharray': RING_C.toFixed(2), 'stroke-dashoffset': RING_C.toFixed(2), transform: 'rotate(-90 7 7)' }}],
   ]);
+  ringSvg.setAttribute('data-agyt-ctx-ring', '1');
   const ringArc = ringSvg.children[1];
   ringArc.style.transition = 'stroke-dashoffset 0.35s ease, stroke 0.25s ease';
   const ctxText = document.createElement('span');
   ctxChip.append(ringSvg, ctxText);
 
-  metricsPill.append(tpsChip, sep1, cacheChip, sep2, ctxChip);
+  metricsPill.append(metricsWdDot, tpsChip, sep1, cacheChip, sep2, ctxChip, metricsEmpty);
 
   // 2b. 防卡死守护微胶囊（紧挨指标胶囊，点击可一键暂停/恢复）
   const wdPill = document.createElement('div');
@@ -1387,10 +1906,25 @@ fn build_unified_inject_js(
   const popFoot = document.createElement('div');
   popFoot.className = 'agyt-pop-foot';
   const popWdInfo = document.createElement('span');
-  const popHint = document.createElement('span');
-  popHint.textContent = '点击守护可暂停';
-  popHint.style.opacity = '0.7';
-  popFoot.append(popWdInfo, popHint);
+  const popFootActions = document.createElement('div');
+  popFootActions.className = 'agyt-pop-foot-actions';
+  const popWdActionBtn = document.createElement('button');
+  popWdActionBtn.type = 'button';
+  popWdActionBtn.className = 'agyt-pop-wd-btn';
+  popWdActionBtn.style.display = 'none';
+  const popWdSwitch = document.createElement('button');
+  popWdSwitch.type = 'button';
+  popWdSwitch.className = 'agyt-pop-switch';
+  popWdSwitch.setAttribute('role', 'switch');
+  const popWdSwitchLabel = document.createElement('span');
+  const popWdSwitchTrack = document.createElement('span');
+  popWdSwitchTrack.className = 'agyt-pop-switch-track';
+  const popWdSwitchThumb = document.createElement('span');
+  popWdSwitchThumb.className = 'agyt-pop-switch-thumb';
+  popWdSwitchTrack.appendChild(popWdSwitchThumb);
+  popWdSwitch.append(popWdSwitchLabel, popWdSwitchTrack);
+  popFootActions.append(popWdActionBtn, popWdSwitch);
+  popFoot.append(popWdInfo, popFootActions);
 
   const popSessions = document.createElement('div');
   popSessions.className = 'agyt-pop-sessions';
@@ -1399,8 +1933,15 @@ fn build_unified_inject_js(
   document.body.appendChild(popover);
 
   let hoverOpen = false;
+  let pinnedOpen = false;
+  function syncPopoverState() {{
+    const open = hoverOpen || pinnedOpen;
+    popover.classList.toggle('show', open);
+    popover.classList.toggle('is-pinned', pinnedOpen);
+    metricsPill.classList.toggle('is-pinned', pinnedOpen);
+  }}
   function positionPopover() {{
-    if (!hoverOpen || !dock.isConnected) return;
+    if ((!hoverOpen && !pinnedOpen) || !dock.isConnected) return;
     const r = dock.getBoundingClientRect();
     const pr = popover.getBoundingClientRect();
     const pw = pr.width || 256;
@@ -1414,13 +1955,52 @@ fn build_unified_inject_js(
   dock.addEventListener('mouseenter', () => {{
     hoverOpen = true;
     renderPopover();
-    popover.classList.add('show');
+    syncPopoverState();
     requestAnimationFrame(positionPopover);
   }});
   dock.addEventListener('mouseleave', () => {{
     hoverOpen = false;
-    popover.classList.remove('show');
+    syncPopoverState();
   }});
+  metricsPill.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    pinnedOpen = !pinnedOpen;
+    if (!pinnedOpen) {{
+      hoverOpen = false;
+    }} else {{
+      renderPopover();
+      requestAnimationFrame(positionPopover);
+    }}
+    syncPopoverState();
+  }});
+  popover.addEventListener('click', (e) => {{
+    e.stopPropagation();
+  }});
+  popWdSwitch.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    setLocalPaused(!state.localPaused);
+  }});
+  popWdActionBtn.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    handleWatchdogPrimaryAction();
+  }});
+  const onDocOutsideClick = (e) => {{
+    if (!pinnedOpen) return;
+    const t = e.target;
+    if (dock.contains(t) || popover.contains(t)) return;
+    pinnedOpen = false;
+    hoverOpen = false;
+    syncPopoverState();
+  }};
+  const onDocKeydown = (e) => {{
+    if (e.key === 'Escape' && pinnedOpen) {{
+      pinnedOpen = false;
+      hoverOpen = false;
+      syncPopoverState();
+    }}
+  }};
+  document.addEventListener('mousedown', onDocOutsideClick, true);
+  document.addEventListener('keydown', onDocKeydown, true);
 
   function getCancelBtn() {{ return document.querySelector('button[data-testid="input-cancel-button"]'); }}
   function getMainContainer() {{
@@ -1436,13 +2016,13 @@ fn build_unified_inject_js(
   // 严格限定在主聊天区内（且排除底栏输入框卡片与自身 dock/菜单）检测命令运行态，绝不误命中左侧栏 Stop execution 按钮
   function isInsideComposerOrDock(el) {{
     if (!el || !el.closest) return false;
-    return !!el.closest('.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay');
+    return !!el.closest('.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay, [data-agyt-xmas="1"]');
   }}
   // 排除所有非正文动态 UI 节点（时间戳、耗时计数器、思考翻译层、悬停按钮、导航条、样式/图标），防止无意义 DOM 抖动清零静默计时
   function isNonContentUiNode(el) {{
     if (!el || !el.closest) return true;
     return !!el.closest(
-      '.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay, [data-testid="tool-group-elapsed"], [data-testid="worked-for-collapsible"], [data-testid="thinking-collapsible-trigger"], [data-testid="user-message-actions"], [data-testid="cascade-system-message-toolbar"], [data-testid="conversation-navigator"], [data-testid="load-older-messages-button"], [data-testid="revert-button"], style, script, noscript, template, svg, button'
+      '.surface-composer-card, .agy-composer-footer, #agy-toolkit-footer-dock, #agy-toolkit-popover, #agy-toolkit-sidebar-alert, #agy-toolkit-file-menu, #agy-toolkit-file-submenu, #agy-toolkit-file-toast, .agyt-thought-overlay, [data-agyt-xmas="1"], [data-testid="tool-group-elapsed"], [data-testid="worked-for-collapsible"], [data-testid="thinking-collapsible-trigger"], [data-testid="user-message-actions"], [data-testid="cascade-system-message-toolbar"], [data-testid="conversation-navigator"], [data-testid="load-older-messages-button"], [data-testid="revert-button"], style, script, noscript, template, svg, button'
     );
   }}
   // 采集左侧栏所有正在运行的会话（convId + 标题），供工具箱后台按会话独立计时
@@ -1547,12 +2127,19 @@ fn build_unified_inject_js(
     return toolStopVisible || toolRunningBadge;
   }}
   function findRetryBtn() {{
-    const btns = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null && !b.disabled && !isInsideComposerOrDock(b));
-    for (let i = btns.length - 1; i >= 0; i--) {{
-      const t = (btns[i].innerText || '').trim();
-      if (!/^(Retry|Try again|重试)$/i.test(t)) continue;
-      const box = (btns[i].closest('div')?.parentElement?.innerText || '').toLowerCase();
-      if (/error|failed|timeout|network|traffic|terminated|重试|失败|错误|超时/.test(box)) return btns[i];
+    const view = watchdogEditor()?.closest('[data-testid="conversation-view"]');
+    if (!view) return null;
+    const cards = view.querySelectorAll('[data-testid="input-box-notification-card"], [data-turn-content="latest"] [role="alert"]');
+    for (const card of cards) {{
+      const turn = card.closest('[data-turn-content]');
+      if (card.closest('[data-testid="conversation-view"]') !== view || (turn && turn.dataset.turnContent !== 'latest')) continue;
+      const button = Array.from(card.querySelectorAll('button')).find(b =>
+        b.offsetParent !== null && !b.disabled && /^(Retry|Try again|重试)$/i.test(b.innerText.trim()));
+      if (!button) continue;
+      // 错误证据必须来自卡片正文，不能让按钮自己的“重试”二字满足条件。
+      const copy = card.cloneNode(true);
+      copy.querySelectorAll('button').forEach(b => b.remove());
+      if (/error|failed|timeout|network|traffic|terminated|capacity|expired|错误|失败|超时|网络|终止|过期|容量/i.test(copy.textContent)) return button;
     }}
     return null;
   }}
@@ -1596,18 +2183,7 @@ fn build_unified_inject_js(
     return textLen + ':' + chunks.length + ':' + tail;
   }}
 
-  function sendTextToComposer(text, protectDraft, expectedToken, target) {{
-    if (typeof expectedToken === 'number') {{
-      if (target ? !verifyRecoveryTarget({{ ...target, mode: 'send' }}, expectedToken) : !canExecuteRecovery(expectedToken)) {{
-        return {{ ok: false, reason: 'aborted' }};
-      }}
-    }}
-    const ed = document.querySelector('[contenteditable="true"][aria-label="Message input"]');
-    if (!ed) return {{ ok: false, reason: 'no_editor' }};
-    const existing = (ed.innerText || '').trim();
-    if (protectDraft && existing.length > 0 && existing !== text) {{
-      return {{ ok: false, reason: 'draft_present' }};
-    }}
+  function insertComposerText(ed, text) {{
     ed.focus();
     let inserted = false;
     try {{
@@ -1616,8 +2192,7 @@ fn build_unified_inject_js(
         try {{ lex.focus && lex.focus(); }} catch {{}}
         for (const k of lex._commands.keys()) {{
           if (k && k.type === 'CONTROLLED_TEXT_INSERTION_COMMAND') {{
-            lex.dispatchCommand(k, text);
-            inserted = true;
+            inserted = lex.dispatchCommand(k, text);
             break;
           }}
         }}
@@ -1626,10 +2201,14 @@ fn build_unified_inject_js(
     if (!inserted) {{
       try {{ inserted = document.execCommand('insertText', false, text); }} catch {{}}
     }}
+    return inserted;
+  }}
+
+  function sendTextToComposer(text) {{
+    const ed = document.querySelector('[contenteditable="true"][aria-label="Message input"]');
+    if (!ed) return {{ ok: false, reason: 'no_editor' }};
+    if (!insertComposerText(ed, text)) return {{ ok: false, reason: 'insert_failed' }};
     setTimeout(() => {{
-      if (typeof expectedToken === 'number') {{
-        if (target ? !verifyRecoveryTarget({{ ...target, mode: 'send' }}, expectedToken) : !canExecuteRecovery(expectedToken)) return;
-      }}
       const sendBtn = document.querySelector('button[data-testid="input-send-button"]') ||
         Array.from(document.querySelectorAll('button')).find(b => !b.disabled && /send|发送/i.test(b.getAttribute('aria-label') || ''));
       if (sendBtn) sendBtn.click();
@@ -1659,14 +2238,29 @@ fn build_unified_inject_js(
     renderHud();
   }}
 
+  {WATCHDOG_HANDOFF_JS}
+
   async function doRecover(mode, expectedToken, target) {{
     if (!verifyRecoveryTarget(target, expectedToken) || state.recovering) return;
     const cs = getOrCreateConvState(target.convId);
-    if (cs.circuitBroken) return;
+    if (cs.circuitBroken && mode !== 'handoff-retry') return;
+    if (mode === 'handoff-retry' && (!state.cfg.watchdogNewChat || cs.handoffRetryTurn == null ||
+        state.workspace?.turn !== cs.handoffRetryTurn || !state.workspace.idle || getCancelBtn())) return;
     state.recovering = true;
     renderHud();
     const label = target.title ? ('「' + target.title.slice(0, 18) + '」(' + target.convId.slice(0, 8) + ')') : target.convId.slice(0, 8);
     try {{
+      if (mode === 'handoff-retry' || (state.cfg.watchdogNewChat && cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask)) {{
+        cs.circuitBroken = true;
+        cs.handoffRetryTurn = null;
+        try {{
+          await handoffToNewChat(target, expectedToken);
+        }} catch (err) {{
+          cs.handoffRetryTurn = err.handoffRetryTurn ?? null;
+          state.lastEvent = '新对话交接停止：' + err.message;
+        }}
+        return;
+      }}
       if (mode === 'retry-btn') {{
         if (!verifyRecoveryTarget(target, expectedToken)) return;
         const rb = findRetryBtn();
@@ -1701,22 +2295,24 @@ fn build_unified_inject_js(
         }} else {{
           await new Promise(r => setTimeout(r, 350));
           if (!verifyRecoveryTarget(postStopTarget, expectedToken)) return;
-          const res = sendTextToComposer('继续', true, expectedToken, postStopTarget);
-          if (res.reason === 'aborted') return;
-          cs.taskRetryCount++;
-          if (res.ok) {{
+          try {{
+            await sendWatchdogText(
+              '继续（若刚才在生成超大文件导致长时间无响应，请改为小步 edit_file 分块修改）',
+              () => verifyRecoveryTarget(postStopTarget, expectedToken),
+            );
+            cs.taskRetryCount++;
             // 标记即将到来的 1 次新 USER_INPUT 轮次由防卡死自动发送「继续」触发，避免心跳误清 taskRetryCount 与熔断状态
             cs.expectAutoTurnFromIdx = typeof target.turnUserIdx === 'number' && target.turnUserIdx >= 0
               ? target.turnUserIdx
               : cs.lastBackendTurnIdx;
             cs.expectAutoTurnUntil = Date.now() + 45000;
+            state.lastEvent = new Date().toLocaleTimeString() + ' ' + label + ' 静默超时，已点击发送「继续」(' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')';
+          }} catch (err) {{
+            state.lastEvent = label + ' 未发送「继续」：' + err.message;
           }}
-          state.lastEvent = res.ok
-            ? (new Date().toLocaleTimeString() + ' ' + label + ' 静默超时，确认目标后自动停止并发送「继续」(' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask + ')')
-            : (new Date().toLocaleTimeString() + ' ' + label + ' 已停止假死会话（保留了输入框草稿）');
         }}
       }}
-      if (cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask) {{
+      if (!state.cfg.watchdogNewChat && cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask) {{
         cs.circuitBroken = true;
       }}
       resetConvIdleTimer(cs, false);
@@ -1810,23 +2406,40 @@ fn build_unified_inject_js(
     const footer = modelBtn.closest('.agy-composer-footer');
     const hostRow = (footer && footer.firstElementChild) || modelBtn.parentElement?.parentElement?.parentElement;
     if (!hostRow) return false;
-    if (dock.parentElement !== hostRow) {{
+    const qp = hostRow.querySelector('[data-agyt-quick-phrases]');
+    if (qp) {{
+      if (dock.parentElement !== hostRow || dock.nextElementSibling !== qp) {{
+        hostRow.insertBefore(dock, qp);
+      }}
+    }} else if (dock.parentElement !== hostRow) {{
       hostRow.appendChild(dock);
     }}
     return true;
   }}
 
   function renderPopover() {{
-    const m = state.metrics;
+    const m = getCurrentMetrics();
     const cs = getCurConvState();
     popModel.textContent = (m && m.model) ? m.model : 'AgyToolkit 本地监控';
     // 彻底解耦：未开启防卡死时，悬浮卡完全不显示防卡死状态标签与底部防卡死行
     if (state.cfg.watchdogEnabled) {{
       popTag.style.display = 'inline-block';
-      popTag.textContent = state.localPaused ? '已暂停' : '守护中';
+      popTag.textContent = state.localPaused ? '已暂停' : cs.circuitBroken ? '已熔断' : '守护中';
       popFoot.style.display = 'flex';
       popWdInfo.textContent = '防卡死 ' + state.cfg.watchdogIdleSec + 's · 重试 ' + cs.taskRetryCount + '/' + state.cfg.watchdogMaxRetriesPerTask;
-      popHint.textContent = state.localPaused ? '点击守护可恢复' : '点击守护可暂停';
+      const isOn = !state.localPaused;
+      popWdSwitch.classList.toggle('is-on', isOn);
+      popWdSwitch.setAttribute('aria-checked', String(isOn));
+      popWdSwitchLabel.textContent = isOn ? '守护开' : '已暂停';
+      if (state.countdownLeft > 0) {{
+        popWdActionBtn.style.display = 'inline-block';
+        popWdActionBtn.textContent = '取消 ' + state.countdownLeft + 's';
+      }} else if (cs.circuitBroken) {{
+        popWdActionBtn.style.display = 'inline-block';
+        popWdActionBtn.textContent = state.cfg.watchdogNewChat && cs.handoffRetryTurn != null ? '重试交接' : '重置熔断';
+      }} else {{
+        popWdActionBtn.style.display = 'none';
+      }}
     }} else {{
       popTag.style.display = 'none';
       popFoot.style.display = 'none';
@@ -1865,8 +2478,26 @@ fn build_unified_inject_js(
     popTrack.style.display = showM ? 'block' : 'none';
 
     if (showM) {{
-      boxTpsV.textContent = (m && typeof m.tps === 'number' && Number.isFinite(m.tps)) ? (m.tps.toFixed(0) + ' tok/s') : '—';
-      boxTpsSub.textContent = (m && typeof m.sessionCalls === 'number' && m.sessionCalls > 0) ? ('全会话累计 ' + m.sessionCalls + ' 次请求') : '最近一次输出';
+      if (m && typeof m.tps === 'number' && Number.isFinite(m.tps)) {{
+        boxTpsV.textContent = m.tps.toFixed(0) + ' tok/s';
+        boxTpsV.style.color = m.tps >= 100 ? '#34d399' : m.tps < 30 ? '#fbbf24' : 'rgba(241, 245, 249, 0.96)';
+      }} else {{
+        boxTpsV.textContent = '—';
+        boxTpsV.style.color = '';
+      }}
+      if (m && typeof m.ttftSec === 'number' && Number.isFinite(m.ttftSec)) {{
+        boxTpsSub.textContent = '首字延迟 ' + m.ttftSec.toFixed(2) + 's';
+        boxTpsSub.style.color = m.ttftSec >= 25
+          ? '#f87171'
+          : m.ttftSec >= 12
+            ? '#fbbf24'
+            : m.ttftSec < 5
+              ? '#6ee7b7'
+              : 'rgba(164, 172, 190, 0.85)';
+      }} else {{
+        boxTpsSub.textContent = '首字延迟 —';
+        boxTpsSub.style.color = 'rgba(164, 172, 190, 0.72)';
+      }}
       if (m && typeof m.cacheHitPct === 'number' && Number.isFinite(m.cacheHitPct)) {{
         boxCacheV.textContent = m.cacheHitPct.toFixed(1) + '%';
         boxCacheV.style.color = m.cacheHitPct >= 80 ? '#4ade80' : '#93c5fd';
@@ -1883,7 +2514,7 @@ fn build_unified_inject_js(
       }}
       if (m && typeof m.ctxPct === 'number' && Number.isFinite(m.ctxPct)) {{
         const pct = Math.max(0, Math.min(100, m.ctxPct));
-        const color = pct >= 82 ? '#f87171' : pct >= 65 ? '#fbbf24' : '#7dd3fc';
+        const color = pct >= 80 ? '#f87171' : pct >= 50 ? '#fbbf24' : '#7dd3fc';
         const detail = (typeof m.ctxUsed === 'number' && typeof m.ctxMax === 'number')
           ? (formatCompactK(m.ctxUsed) + ' / ' + formatCompactK(m.ctxMax) + ' (' + pct.toFixed(0) + '%)')
           : (pct.toFixed(0) + '%');
@@ -1899,20 +2530,32 @@ fn build_unified_inject_js(
     }}
   }}
 
+  function isMetricsHostOnline() {{
+    return lastMetricsSyncAt > 0 && (Date.now() - lastMetricsSyncAt) <= METRICS_HOST_OFFLINE_MS;
+  }}
+
   function renderHud() {{
     if (!ensureDockMounted()) return;
 
-    // 1. 更新遥测微胶囊（速度 · 缓存 · 上下文环）— 严格只受 showMetricsBar 控制
-    const m = state.metrics;
+    // 1. 更新遥测微胶囊（速度 · 缓存 · 上下文环）— 仅在工具箱在线且当前会话存在真实用量数据时显示，绝不展示「暂无用量数据」
+    const hostOnline = isMetricsHostOnline();
+    const m = hostOnline ? getCurrentMetrics() : null;
     const hasTps = !!(m && typeof m.tps === 'number' && Number.isFinite(m.tps));
     const hasCache = !!(m && typeof m.cacheHitPct === 'number' && Number.isFinite(m.cacheHitPct));
     const hasCtx = !!(m && typeof m.ctxPct === 'number' && Number.isFinite(m.ctxPct));
-    const showMetrics = !!(state.cfg.showMetricsBar && (hasTps || hasCache || hasCtx));
+    const hasAnyMetric = hasTps || hasCache || hasCtx;
+    const showMetrics = !!state.cfg.showMetricsBar && hostOnline && hasAnyMetric;
+    dock.setAttribute('data-agyt-host-online', hostOnline ? '1' : '0');
+    dock.setAttribute('data-agyt-metrics-enabled', state.cfg.showMetricsBar ? '1' : '0');
     metricsPill.style.display = showMetrics ? 'inline-flex' : 'none';
+    metricsEmpty.style.display = 'none';
 
     if (showMetrics) {{
       tpsChip.style.display = hasTps ? 'inline-flex' : 'none';
-      if (hasTps) tpsText.textContent = m.tps.toFixed(0) + ' t/s';
+      if (hasTps) {{
+        tpsText.textContent = m.tps.toFixed(0) + ' t/s';
+        tpsText.style.color = m.tps >= 100 ? '#34d399' : m.tps < 30 ? '#fbbf24' : 'rgba(226, 232, 240, 0.94)';
+      }}
 
       cacheChip.style.display = hasCache ? 'inline-flex' : 'none';
       if (hasCache) {{
@@ -1923,29 +2566,36 @@ fn build_unified_inject_js(
       ctxChip.style.display = hasCtx ? 'inline-flex' : 'none';
       if (hasCtx) {{
         const pct = Math.max(0, Math.min(100, m.ctxPct));
-        const ctxColor = pct >= 82 ? '#f87171' : pct >= 65 ? '#fbbf24' : '#7dd3fc';
+        const ctxColor = pct >= 80 ? '#f87171' : pct >= 50 ? '#fbbf24' : '#7dd3fc';
         ringArc.setAttribute('stroke', ctxColor);
         ringArc.setAttribute('stroke-dashoffset', (RING_C * (1 - pct / 100)).toFixed(2));
         ctxText.textContent = pct.toFixed(0) + '%';
-        ctxText.style.color = pct >= 65 ? ctxColor : 'rgba(206, 210, 222, 0.88)';
+        ctxText.style.color = pct >= 50 ? ctxColor : 'rgba(206, 210, 222, 0.88)';
       }}
 
       sep1.style.display = (hasTps && (hasCache || hasCtx)) ? 'inline-block' : 'none';
       sep2.style.display = (hasCache && hasCtx) ? 'inline-block' : 'none';
+    }} else if (hoverOpen || pinnedOpen) {{
+      pinnedOpen = false;
+      hoverOpen = false;
+      syncPopoverState();
     }}
 
-    // 2. 更新底栏防卡死守护微胶囊 — 彻底独立：关闭防卡死时直接隐藏，绝不显示「已暂停」
+    // 2. 更新底栏防卡死守护状态 — 彻底独立：关闭防卡死时直接隐藏，绝不显示「已暂停」
     if (!state.cfg.watchdogEnabled) {{
+      metricsWdDot.style.display = 'none';
       wdPill.style.display = 'none';
       sbAlertPill.style.display = 'none';
       sbAlertBanner.style.display = 'none';
       if (!showMetrics) {{
         dock.style.display = 'none';
-        popover.classList.remove('show');
+        pinnedOpen = false;
+        hoverOpen = false;
+        syncPopoverState();
       }} else {{
         dock.style.display = 'inline-flex';
       }}
-      if (hoverOpen) {{
+      if (hoverOpen || pinnedOpen) {{
         renderPopover();
         positionPopover();
       }}
@@ -1954,60 +2604,81 @@ fn build_unified_inject_js(
 
     const cs = getCurConvState();
     dock.style.display = 'inline-flex';
-    wdPill.style.display = 'inline-flex';
     wdPill.classList.remove('is-paused', 'is-warn', 'is-danger');
     dot.classList.remove('pulse');
+    metricsWdDot.classList.remove('pulse');
     btn.style.display = 'none';
+
+    const needUrgentPill =
+      !showMetrics ||
+      state.recovering ||
+      state.countdownLeft > 0 ||
+      cs.circuitBroken ||
+      state.noticeUntil > Date.now();
+    // 有指标胶囊且处于常规状态时，直接把守护状态浓缩为指标胶囊左端圆点 + 悬浮卡底栏开关，告别多余胶囊
+    wdPill.style.display = needUrgentPill ? 'inline-flex' : 'none';
+    metricsWdDot.style.display = showMetrics ? 'inline-block' : 'none';
+
+    let wdColor = '#34d399';
+    let wdShadow = '0 0 6px rgba(52, 211, 153, 0.48)';
+    let wdPulse = false;
 
     if (state.localPaused) {{
       wdPill.classList.add('is-paused');
-      dot.style.background = '#71717a';
-      dot.style.boxShadow = 'none';
+      wdColor = '#71717a';
+      wdShadow = 'none';
       textSpan.textContent = '已暂停';
     }} else if (state.recovering) {{
-      dot.classList.add('pulse');
-      dot.style.background = '#38bdf8';
-      dot.style.boxShadow = '0 0 8px rgba(56, 189, 248, 0.7)';
+      wdPulse = true;
+      wdColor = '#38bdf8';
+      wdShadow = '0 0 8px rgba(56, 189, 248, 0.7)';
       textSpan.textContent = '恢复中...';
     }} else if (state.countdownLeft > 0) {{
       wdPill.classList.add('is-warn');
-      dot.classList.add('pulse');
-      dot.style.background = '#f59e0b';
-      dot.style.boxShadow = '0 0 8px rgba(245, 158, 11, 0.75)';
+      wdPulse = true;
+      wdColor = '#f59e0b';
+      wdShadow = '0 0 8px rgba(245, 158, 11, 0.75)';
       const tgtTag = state.countdownTarget && state.countdownTarget.convId ? ('[' + state.countdownTarget.convId.slice(0, 6) + '] ') : '';
-      textSpan.textContent = (state.countdownMode === 'retry-btn' ? '重试 ' : '恢复 ') + tgtTag + state.countdownLeft + 's';
+      textSpan.textContent = (state.cfg.watchdogNewChat && cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask ? '新对话接手 ' : state.countdownMode === 'retry-btn' ? '重试 ' : '恢复 ') + tgtTag + state.countdownLeft + 's';
       btn.textContent = '取消';
       btn.style.display = 'inline-block';
     }} else if (cs.circuitBroken) {{
       wdPill.classList.add('is-danger');
-      dot.style.background = '#ef4444';
-      dot.style.boxShadow = '0 0 8px rgba(239, 68, 68, 0.65)';
+      wdColor = '#ef4444';
+      wdShadow = '0 0 8px rgba(239, 68, 68, 0.65)';
       textSpan.textContent = '已熔断';
-      btn.textContent = '重置';
+      btn.textContent = state.cfg.watchdogNewChat && cs.handoffRetryTurn != null ? '重试交接' : '重置';
       btn.style.display = 'inline-block';
     }} else if (state.noticeUntil > Date.now()) {{
-      dot.style.background = '#34d399';
-      dot.style.boxShadow = '0 0 6px rgba(52, 211, 153, 0.55)';
+      wdColor = '#34d399';
+      wdShadow = '0 0 6px rgba(52, 211, 153, 0.55)';
       textSpan.textContent = state.noticeText;
     }} else if (state.running) {{
       if (isToolRunning()) {{
         const toolSec = cs.toolRunningSince ? Math.floor((Date.now() - cs.toolRunningSince) / 1000) : 0;
-        dot.classList.add('pulse');
-        dot.style.background = '#60a5fa';
-        dot.style.boxShadow = '0 0 7px rgba(96, 165, 250, 0.65)';
+        wdPulse = true;
+        wdColor = '#60a5fa';
+        wdShadow = '0 0 7px rgba(96, 165, 250, 0.65)';
         textSpan.textContent = '执行 ' + toolSec + 's';
       }} else {{
         const idle = Math.max(0, Math.floor((Date.now() - cs.lastChangeAt) / 1000));
         const near = idle > state.cfg.watchdogIdleSec * 0.7;
-        dot.classList.add('pulse');
-        dot.style.background = near ? '#fbbf24' : '#34d399';
-        dot.style.boxShadow = near ? '0 0 7px rgba(251, 191, 36, 0.65)' : '0 0 7px rgba(52, 211, 153, 0.55)';
+        wdPulse = true;
+        wdColor = near ? '#fbbf24' : '#34d399';
+        wdShadow = near ? '0 0 7px rgba(251, 191, 36, 0.65)' : '0 0 7px rgba(52, 211, 153, 0.55)';
         textSpan.textContent = idle > 0 ? (idle + '/' + state.cfg.watchdogIdleSec + 's') : '监控中';
       }}
     }} else {{
-      dot.style.background = '#34d399';
-      dot.style.boxShadow = '0 0 6px rgba(52, 211, 153, 0.48)';
       textSpan.textContent = '守护';
+    }}
+
+    dot.style.background = wdColor;
+    dot.style.boxShadow = wdShadow;
+    metricsWdDot.style.background = wdColor;
+    metricsWdDot.style.boxShadow = wdShadow;
+    if (wdPulse) {{
+      dot.classList.add('pulse');
+      metricsWdDot.classList.add('pulse');
     }}
 
     // 3. 更新侧栏疑似卡住提醒微胶囊与轻量浮动提示条（只提醒，不误操作当前页）
@@ -2039,7 +2710,7 @@ fn build_unified_inject_js(
       sbAlertBanner.style.display = 'none';
     }}
 
-    if (hoverOpen) {{
+    if (hoverOpen || pinnedOpen) {{
       renderPopover();
       positionPopover();
     }}
@@ -2054,15 +2725,16 @@ fn build_unified_inject_js(
     renderHud();
   }}
 
-  wdPill.addEventListener('click', (e) => {{
-    if (e.target === btn) return;
-    setLocalPaused(!state.localPaused);
-  }});
-  btn.addEventListener('click', (e) => {{
-    e.stopPropagation();
+  function handleWatchdogPrimaryAction() {{
     const cs = getCurConvState();
     if (state.countdownLeft > 0) cancelCountdown(true);
     else if (cs.circuitBroken) {{
+      if (state.cfg.watchdogNewChat && cs.handoffRetryTurn != null && state.workspace?.turn === cs.handoffRetryTurn && state.workspace.idle && !getCancelBtn()) {{
+        const target = buildRecoveryTarget('handoff-retry');
+        if (target) doRecover('handoff-retry', ++state.recoveryToken, target);
+        return;
+      }}
+      cs.handoffRetryTurn = null;
       cs.circuitBroken = false;
       cs.taskRetryCount = 0;
       cs.expectAutoTurnUntil = 0;
@@ -2070,6 +2742,15 @@ fn build_unified_inject_js(
       resetConvIdleTimer(cs, true);
       renderHud();
     }}
+  }}
+
+  wdPill.addEventListener('click', (e) => {{
+    if (e.target === btn) return;
+    setLocalPaused(!state.localPaused);
+  }});
+  btn.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    handleWatchdogPrimaryAction();
   }});
 
   function destroySelf() {{
@@ -2077,6 +2758,8 @@ fn build_unified_inject_js(
     state.destroyed = true;
     clearInterval(timer);
     cancelCountdown(false);
+    document.removeEventListener('mousedown', onDocOutsideClick, true);
+    document.removeEventListener('keydown', onDocKeydown, true);
     try {{ restoreAllLocalization(); }} catch {{}}
     try {{ clearAllThoughtOverlays(); }} catch {{}}
     try {{ dock.remove(); }} catch {{}}
@@ -2098,7 +2781,8 @@ fn build_unified_inject_js(
       destroySelf();
       return;
     }}
-    claimToolkitOwner();
+    if (isHostBridgeOnline()) claimToolkitOwner();
+    else revokeWatchdogHost();
     const curCid = getCurrentConvId();
     const cs = getOrCreateConvState(curCid);
     if (location.href !== state.lastUrl) {{
@@ -2120,6 +2804,7 @@ fn build_unified_inject_js(
       renderHud();
       return;
     }}
+    if (!state.cfg.watchdogNewChat && cs.taskRetryCount >= state.cfg.watchdogMaxRetriesPerTask) cs.circuitBroken = true;
     if (!isToolkitOwner() || state.recovering || state.countdownLeft > 0 || cs.circuitBroken) {{
       state.running = isRun;
       renderHud();
@@ -2188,6 +2873,7 @@ fn build_unified_inject_js(
     }}
   }}, 1000);
 
+  syncQuickPhrases(CFG);
   applyTurnProgress(TURN_PROGRESS);
   applyMonitorSnapshot(MONITOR);
   renderHud();
@@ -2196,7 +2882,16 @@ fn build_unified_inject_js(
   const api = {{
     version: WATCHDOG_VER,
     instanceId: INSTANCE_ID,
-    updateConfig: (next, nextMetrics, nextProgress, nextMonitor) => {{
+    updateConfig: (next, nextMetrics, nextProgress, nextMonitor, workspace) => {{
+      if (next.configVersion < state.lastConfigVersion) return false;
+      state.lastConfigVersion = next.configVersion;
+      const now = Date.now();
+      // 后台页面定时器可能被浏览器节流，补到的心跳也要先作废已过期的恢复操作。
+      if (!isHostBridgeOnline()) revokeWatchdogHost();
+      lastHostBridgeAt = now;
+      lastThoughtBridgeAt = now;
+      lastMetricsSyncAt = now;
+      state.workspace = workspace;
       const prevLoc = state.cfg.localizeZh;
       const prevThought = state.cfg.translateThoughtZh;
       const nextRemoteWd = !!next.watchdogEnabled;
@@ -2209,6 +2904,7 @@ fn build_unified_inject_js(
       if (nextMetrics !== undefined) state.metrics = nextMetrics;
       if (nextProgress !== undefined) applyTurnProgress(nextProgress);
       if (!next.watchdogEnabled) {{
+        state.recoveryToken++;
         state.monitor = null;
       }} else if (nextMonitor !== undefined) {{
         applyMonitorSnapshot(nextMonitor);
@@ -2228,9 +2924,20 @@ fn build_unified_inject_js(
       }}
       if (prevThought && !next.translateThoughtZh) clearAllThoughtOverlays();
       if (next.translateThoughtZh) scanThoughtPanels();
+      syncQuickPhrases(next);
       renderHud();
     }},
     setLocalPaused: (paused) => setLocalPaused(paused),
+    markHostOffline: () => {{
+      lastMetricsSyncAt = 0;
+      lastThoughtBridgeAt = null;
+      state.metrics = null;
+      pinnedOpen = false;
+      hoverOpen = false;
+      revokeWatchdogHost();
+      syncPopoverState();
+      renderHud();
+    }},
     getPageWatchdogReport: () => {{
       const cid = getCurrentConvId();
       const cs = getOrCreateConvState(cid);
@@ -2285,6 +2992,7 @@ fn build_unified_inject_js(
       }};
     }},
     drainPendingThoughts: () => {{
+      lastThoughtBridgeAt = Date.now();
       if (!state.cfg.translateThoughtZh) return [];
       scanThoughtPanels();
       const batch = [];
@@ -2297,71 +3005,113 @@ fn build_unified_inject_js(
       }}
       return batch;
     }},
-    applyThoughtTranslations: (map) => {{
-      if (!map || typeof map !== 'object') return;
+    applyThoughtTranslations: (map, errMap) => {{
+      lastThoughtBridgeAt = Date.now();
       let added = false;
-      for (const [sig, zh] of Object.entries(map)) {{
-        inflightThoughts.delete(sig);
-        if (typeof zh === 'string' && zh.trim()) {{
-          thoughtCache.set(sig, zh);
-          added = true;
+      let changed = false;
+      const now = Date.now();
+      if (map && typeof map === 'object') {{
+        for (const [sig, zh] of Object.entries(map)) {{
+          inflightThoughts.delete(sig);
+          thoughtErrors.delete(sig);
+          if (typeof zh === 'string' && zh.trim()) {{
+            thoughtCache.set(sig, zh);
+            added = true;
+            changed = true;
+          }}
         }}
       }}
-      if (added) {{
-        persistThoughtCache();
-        scanThoughtPanels();
+      if (errMap && typeof errMap === 'object') {{
+        for (const [sig, err] of Object.entries(errMap)) {{
+          inflightThoughts.delete(sig);
+          if (!thoughtCache.has(sig)) {{
+            thoughtErrors.set(sig, {{ msg: String(err || '翻译请求失败'), at: now }});
+            changed = true;
+          }}
+        }}
       }}
+      if (added) persistThoughtCache();
+      if (changed) scanThoughtPanels();
     }},
-    sendText: (txt) => sendTextToComposer(txt, false),
+    sendText: (txt) => sendTextToComposer(txt),
     getLastEvent: () => state.lastEvent,
     destroy: () => destroySelf(),
   }};
   window[KEY] = api;
   return 'MOUNTED';
-}})()"#
+}})()"##
     )
 }
 
-const ZH_DICT_VER: &str = "20261127-2";
+const ZH_DICT_VER: &str = "20261204-1";
 
 /// 首次或词典版本升级时向页面下发宿主汉化词典（已加载同版本则直接跳过，零冗余流量）
-fn ensure_dict_loaded(ws_url: &str) {
+fn ensure_dict_loaded(ws_url: &str) -> Result<(), String> {
     let check_js = format!(
         "window.__agyToolkitZhDictVer === '{ZH_DICT_VER}' && Boolean(window.__agyToolkitZhDict)"
     );
-    if let Ok(res) = eval_cdp(ws_url, &check_js) {
-        if res.pointer("/result/result/value").and_then(|v| v.as_bool()) == Some(true) {
-            return;
-        }
+    let res = eval_cdp(ws_url, &check_js)?;
+    if res.pointer("/result/result/value").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
     }
     let js = format!(
         "(() => {{ window.__agyToolkitZhDict = {ZH_CN_DICT_JSON}; window.__agyToolkitZhDictVer = '{ZH_DICT_VER}'; return true; }})()"
     );
-    let _ = eval_cdp(ws_url, &js);
+    eval_cdp(ws_url, &js).map(|_| ())
 }
 
-/// 按需注入并同步文件右键「打开方式 / 资源管理器」菜单模块
-fn sync_file_context_menu(ws_url: &str, cfg: &EnhancementConfig) {
-    let loaded = eval_cdp(ws_url, "Boolean(window.__agyToolkitFileMenu)")
-        .ok()
-        .and_then(|res| res.pointer("/result/result/value").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
+/// 按需注入并同步圣诞光学棱镜主题特效模块（关闭即无损清理所有 DOM/样式/动画循环）
+fn sync_christmas_theme(
+    ws_url: &str,
+    cfg: &EnhancementConfig,
+    version: u64,
+    metrics: Option<&LiveMetrics>,
+    home_summary: Option<&usage::ChristmasHomeSummary>,
+) -> Result<(), String> {
+    let res = eval_cdp(ws_url, "window.__agyToolkitChristmasTheme?.version || ''")?;
+    let loaded_ver = res.pointer("/result/result/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
 
-    if !cfg.file_context_menu {
-        if loaded {
-            let _ = eval_cdp(ws_url, "window.__agyToolkitFileMenu?.sync?.(false, [])");
+    if !cfg.christmas_theme_enabled {
+        if !loaded_ver.is_empty() {
+            eval_cdp_config(
+                ws_url,
+                &christmas_config_script(json!({ "enabled": false }), version),
+                version,
+            )?;
         }
-        return;
+        return Ok(());
     }
 
-    if !loaded {
-        let _ = eval_cdp(ws_url, FILE_CONTEXT_MENU_JS);
+    if loaded_ver != CHRISTMAS_THEME_VER {
+        eval_cdp_config(ws_url, CHRISTMAS_THEME_JS, version)?;
     }
 
-    let apps = file_opener::detect_installed_apps(&cfg.custom_open_apps);
-    let apps_json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".to_string());
-    let sync_js = format!("window.__agyToolkitFileMenu?.sync?.(true, {apps_json})");
-    let _ = eval_cdp(ws_url, &sync_js);
+    let payload = json!({
+        "enabled": cfg.christmas_theme_enabled,
+        "preset": cfg.christmas_theme_preset,
+        "snowIntensity": cfg.christmas_snow_intensity,
+        "opticalPrism": cfg.christmas_optical_prism,
+        "fairyLights": cfg.christmas_fairy_lights,
+        "contextVial": cfg.christmas_context_vial,
+        "homeDashboard": cfg.christmas_home_dashboard,
+        "chinese": cfg.localize_zh,
+        "metrics": metrics,
+        "homeSummary": home_summary,
+    });
+    eval_cdp_config(ws_url, &christmas_config_script(payload, version), version).map(|_| ())
+}
+
+fn christmas_config_script(payload: serde_json::Value, version: u64) -> String {
+    let host_session = host_session_id();
+    format!(r#"(() => {{
+        if (window.__agyToolkitOfflineHost === '{host_session}') return;
+        const previous = window.__agyToolkitChristmasConfig;
+        if (previous?.host === '{host_session}' && previous.version > {version}) return;
+        window.__agyToolkitChristmasConfig = {{ host: '{host_session}', version: {version} }};
+        window.__agyToolkitChristmasTheme?.sync?.({payload});
+    }})()"#)
 }
 
 /// 从已打开的 AGY 页面拉取当前会话与左侧栏的运行态摘要（供后台全会话监控聚合）
@@ -2377,7 +3127,7 @@ fn pull_page_watchdog_report(ws_url: &str, page_url: &str, page_title: &str) -> 
 
     if let Ok(res) = eval_cdp(
         ws_url,
-        "(window.__agyToolkitInjectV16 || window.__agyToolkitInjectV15)?.getPageWatchdogReport?.() || null",
+        "(window.__agyToolkitInjectV24 || window.__agyToolkitInjectV23 || window.__agyToolkitInjectV22 || window.__agyToolkitInjectV21 || window.__agyToolkitInjectV20 || window.__agyToolkitInjectV19 || window.__agyToolkitInjectV18 || window.__agyToolkitInjectV16 || window.__agyToolkitInjectV15)?.getPageWatchdogReport?.() || null",
     ) {
         if let Some(val) = res.pointer("/result/result/value") {
             if !val.is_null() {
@@ -2401,9 +3151,202 @@ fn pull_page_watchdog_report(ws_url: &str, page_url: &str, page_title: &str) -> 
     }
 }
 
+/// 退出 AgyToolkit 前向本地 Antigravity 页面发送离线信号，立刻隐藏用量胶囊与空雪景瓶（强杀时由前端心跳超时自动兜底）
+pub fn notify_host_offline() {
+    HOST_EXITING.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + HOST_OFFLINE_TIMEOUT;
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    // 总时限也覆盖读取 DevToolsActivePort 和发现窗口，退出流程只等待剩余时间。
+    let _ = std::thread::Builder::new().spawn(move || {
+        if let Ok((_, pages)) = find_hub_pages() {
+            notify_pages_offline(pages, deadline);
+        }
+        let _ = finished.send(());
+    });
+    let _ = wait.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+}
+
+fn notify_pages_offline(pages: Vec<HubPage>, deadline: Instant) {
+    let host_session = host_session_id();
+    let js = format!(r#"(() => {{
+        const session = '{host_session}';
+        window.__agyToolkitOfflineHost = session;
+        if (window.__agyToolkitHostSession && window.__agyToolkitHostSession !== session) return;
+        try {{ window.__agyToolkitInjectV24?.markHostOffline?.(); }}
+        finally {{ window.__agyToolkitChristmasTheme?.markHostOffline?.(); }}
+    }})()"#);
+    // 所有窗口共享同一截止时间并行通知，单个卡死窗口不会耗尽其他窗口的机会。
+    std::thread::scope(|scope| {
+        for page in pages {
+            let js = &js;
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _ = eval_cdp_until(&page.ws_url, js, deadline);
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod cdp_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    #[test]
+    fn page_config_serializes_only_allowed_fields() {
+        let cfg = EnhancementConfig::default();
+        let value = serde_json::to_value(PageEnhancementConfig::new(&cfg, 12)).unwrap();
+        let keys = value.as_object().unwrap();
+        for key in [
+            "localizeZh", "translateThoughtZh", "showMetricsBar", "watchdogEnabled",
+            "watchdogNewChat", "watchdogIdleSec", "watchdogCountdownSec",
+            "watchdogMaxRetriesPerTask", "quickPhrasesEnabled", "quickPhrases", "configVersion",
+        ] {
+            assert!(keys.contains_key(key), "{key}");
+        }
+        assert_eq!(keys.len(), 11);
+        assert_eq!(value["configVersion"], 12);
+        for key in ["proxyUrl", "customOpenApps", "minimizeToTray", "codexReviewEntry"] {
+            assert!(!keys.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn old_config_version_skips_eval_and_conversation_pages_skip_home_cache() {
+        assert!(config_is_current(CONFIG_VERSION.load(Ordering::SeqCst)));
+        let error = eval_cdp_config("无效地址", "42", 0).unwrap_err();
+        assert!(error.contains("快照已失效"));
+        assert!(is_home_page("https://127.0.0.1:8888/?project=a"));
+        assert!(!is_home_page("https://127.0.0.1:8888/c/abc?project=a"));
+        assert!(!is_home_page("https://127.0.0.1:8888/settings"));
+    }
+
+    #[test]
+    fn validates_loopback_ws_without_resolving_remote_hosts() {
+        for url in ["ws://localhost:3000/a", "ws://127.0.0.1:3000/a", "ws://[::1]:3000/a"] {
+            assert!(validate_loopback_cdp_ws(url).is_ok(), "{url}");
+        }
+        for url in [
+            "wss://127.0.0.1/a", "ws://192.0.2.1/a", "ws://example.invalid/a",
+            "ws://localhost:0/a", "ws://user@localhost/a",
+        ] {
+            assert!(validate_loopback_cdp_ws(url).is_err(), "{url}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_listener_owned_by_toolkit_cannot_be_a_file_bridge() {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(verify_cdp_port_owner(socket.local_addr().unwrap().port(), None).is_err());
+    }
+
+    #[test]
+    fn file_binding_requires_both_isolated_context_and_connection_nonce() {
+        let event = |context_id, nonce: Option<&str>| {
+            let mut payload = json!({ "id": 1, "action": "reveal", "path": "README.md" });
+            if let Some(nonce) = nonce {
+                payload["nonce"] = json!(nonce);
+            }
+            json!({
+                "method": "Runtime.bindingCalled",
+                "params": {
+                    "name": "__agyToolkitFileAction", "executionContextId": context_id,
+                    "payload": payload.to_string(),
+                },
+            })
+        };
+        assert!(authorized_file_request(&event(20, Some("有效")), 21, "有效").is_none());
+        assert!(authorized_file_request(&event(21, None), 21, "有效").is_none());
+        assert!(authorized_file_request(&event(21, Some("旧连接")), 21, "有效").is_none());
+        let req = authorized_file_request(&event(21, Some("有效")), 21, "有效").unwrap();
+        assert_eq!(req.path, "README.md");
+    }
+
+    fn test_endpoint(serve: impl FnOnce(TcpStream) + Send + 'static) -> (HubPage, JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let page = HubPage {
+            ws_url: format!("ws://{}/test", listener.local_addr().unwrap()),
+            title: String::new(),
+            url: String::new(),
+        };
+        let worker = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            serve(tcp);
+        });
+        (page, worker)
+    }
+
+    #[test]
+    fn eval_deadline_bounds_hung_handshake_and_hung_response() {
+        for handshake in [false, true] {
+            let (page, server) = test_endpoint(move |mut tcp| {
+                if handshake {
+                    let mut ws = tungstenite::accept(tcp).unwrap();
+                    ws.read().unwrap();
+                    let _ = ws.read();
+                } else {
+                    // 让 TCP 连接保持打开，但不响应 WebSocket 握手。
+                    let _ = tcp.read_to_end(&mut Vec::new());
+                }
+            });
+            let started = Instant::now();
+            let err = eval_cdp_until(&page.ws_url, "42", started + Duration::from_millis(200))
+                .unwrap_err();
+            assert!(err.contains(if handshake { "读取 CDP 响应失败" } else { "WebSocket 握手失败" }), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(1));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn eval_reports_protocol_errors_and_script_exceptions() {
+        for (response, expected) in [
+            (json!({"id": 1, "error": {"message": "unknown method"}}), "CDP 返回错误"),
+            (json!({"id": 1, "result": {"exceptionDetails": {"text": "Uncaught"}}}), "CDP 脚本执行异常"),
+        ] {
+            let (page, server) = test_endpoint(move |tcp| {
+                let mut ws = tungstenite::accept(tcp).unwrap();
+                ws.read().unwrap();
+                ws.send(Message::Text(response.to_string())).unwrap();
+            });
+            let err = eval_cdp_until(&page.ws_url, "42", Instant::now() + CDP_EVAL_TIMEOUT).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn offline_notification_reaches_other_pages_under_a_shared_deadline() {
+        let (hung, hung_server) = test_endpoint(|mut tcp| {
+            let _ = tcp.read_to_end(&mut Vec::new());
+        });
+        let (live, live_server) = test_endpoint(|tcp| {
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let request = ws.read().unwrap().into_text().unwrap();
+            assert!(request.contains("markHostOffline"));
+            ws.send(Message::Text(json!({"id": 1, "result": {}}).to_string())).unwrap();
+        });
+        let started = Instant::now();
+        notify_pages_offline(vec![hung, live], started + Duration::from_millis(350));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        hung_server.join().unwrap();
+        live_server.join().unwrap();
+    }
+}
+
+fn is_home_page(url: &str) -> bool {
+    let Some((_, address)) = url.split_once("://") else { return false };
+    let address = address.split(['?', '#']).next().unwrap_or_default();
+    address.split_once('/').is_none_or(|(_, path)| path.is_empty())
+}
+
 /// 同步注入增强脚本并执行全会话后台防卡死监控：返回 (最新页面事件, 全会话监控快照, 新增卡顿提醒)
 pub fn sync_inject_and_monitor(
     cfg: &EnhancementConfig,
+    version: u64,
 ) -> (Option<String>, WatchdogMonitorSnapshot, Vec<StallAlert>) {
     let pages = find_hub_pages().map(|(_, p)| p).unwrap_or_default();
     let mut reports: Vec<PageWatchdogReport> = Vec::with_capacity(pages.len());
@@ -2416,20 +3359,36 @@ pub fn sync_inject_and_monitor(
     }
 
     // 即使暂时无打开页面或未启用指标栏，工具箱后台仍按会话 ID 与轮次独立监控所有运行中会话
-    let (monitor_snap, new_alerts) = watchdog_monitor::poll_all_running_sessions(cfg, &reports);
+    let (monitor_snap, new_alerts) = watchdog_monitor::poll_all_running_sessions(cfg, &reports, || config_is_current(version));
+
+    let home_summary = (cfg.christmas_theme_enabled && cfg.christmas_home_dashboard
+        && pages.iter().any(|page| is_home_page(&page.url)))
+        .then(usage::read_christmas_home_summary)
+        .flatten();
+    let need_metrics =
+        cfg.show_metrics_bar || (cfg.christmas_theme_enabled && cfg.christmas_context_vial);
 
     let mut latest_event: Option<String> = None;
     for page in pages {
-        if cfg.localize_zh {
-            ensure_dict_loaded(&page.ws_url);
+        if !config_is_current(version) {
+            break;
         }
-        sync_file_context_menu(&page.ws_url, cfg);
+        if cfg.localize_zh {
+            let _ = ensure_dict_loaded(&page.ws_url);
+        }
         let conv_id = extract_conv_id_from_url(&page.url);
-        let metrics = if cfg.show_metrics_bar {
-            usage::read_live_metrics(conv_id.as_deref())
+        let metrics = if need_metrics {
+            conv_id.as_deref().and_then(usage::read_live_metrics)
         } else {
             None
         };
+        let _ = sync_christmas_theme(
+            &page.ws_url,
+            cfg,
+            version,
+            metrics.as_ref(),
+            home_summary.as_ref().filter(|_| is_home_page(&page.url)),
+        );
         // 按当前会话 ID 与当前轮次只读检查后台进度，完全独立于 show_metrics_bar
         let turn_progress = if cfg.watchdog_enabled {
             conv_id.as_deref().and_then(usage::read_turn_progress)
@@ -2438,11 +3397,13 @@ pub fn sync_inject_and_monitor(
         };
         let js = build_unified_inject_js(
             cfg,
+            version,
             metrics.as_ref(),
             turn_progress.as_ref(),
             Some(&monitor_snap),
+            conv_id.as_deref(),
         );
-        if let Ok(res) = eval_cdp(&page.ws_url, &js) {
+        if let Ok(res) = eval_cdp_config(&page.ws_url, &js, version) {
             if let Some(val) = res.pointer("/result/result/value").and_then(|v| v.as_str()) {
                 if val != "MOUNTED" && val != "UPDATED" && !val.trim().is_empty() {
                     latest_event = Some(val.to_string());
@@ -2454,27 +3415,34 @@ pub fn sync_inject_and_monitor(
 }
 
 /// 同步注入/更新统一增强脚本到当前所有 Antigravity 聊天页面
-pub fn sync_inject_enhancements(cfg: &EnhancementConfig) -> Result<String, String> {
+pub fn sync_inject_enhancements(cfg: &EnhancementConfig, version: u64) -> Result<String, String> {
     let (_, pages) = find_hub_pages()?;
-    let monitor_snap = cfg.watchdog_enabled.then(|| {
-        let reports: Vec<_> = pages
-            .iter()
-            .map(|page| pull_page_watchdog_report(&page.ws_url, &page.url, &page.title))
-            .collect();
-        watchdog_monitor::poll_all_running_sessions(cfg, &reports).0
-    });
+    let monitor_snap = cfg.watchdog_enabled.then(watchdog_monitor::get_latest_snapshot);
+    let home_summary = (cfg.christmas_theme_enabled && cfg.christmas_home_dashboard
+        && pages.iter().any(|page| is_home_page(&page.url)))
+        .then(usage::read_christmas_home_summary)
+        .flatten();
+    let need_metrics =
+        cfg.show_metrics_bar || (cfg.christmas_theme_enabled && cfg.christmas_context_vial);
     let mut mounted = 0;
     for page in pages {
-        if cfg.localize_zh {
-            ensure_dict_loaded(&page.ws_url);
+        if !config_is_current(version) {
+            break;
         }
-        sync_file_context_menu(&page.ws_url, cfg);
+        let dict_synced = !cfg.localize_zh || ensure_dict_loaded(&page.ws_url).is_ok();
         let conv_id = extract_conv_id_from_url(&page.url);
-        let metrics = if cfg.show_metrics_bar {
-            usage::read_live_metrics(conv_id.as_deref())
+        let metrics = if need_metrics {
+            conv_id.as_deref().and_then(usage::read_live_metrics)
         } else {
             None
         };
+        let theme_synced = sync_christmas_theme(
+            &page.ws_url,
+            cfg,
+            version,
+            metrics.as_ref(),
+            home_summary.as_ref().filter(|_| is_home_page(&page.url)),
+        ).is_ok();
         let turn_progress = if cfg.watchdog_enabled {
             conv_id.as_deref().and_then(usage::read_turn_progress)
         } else {
@@ -2482,153 +3450,207 @@ pub fn sync_inject_enhancements(cfg: &EnhancementConfig) -> Result<String, Strin
         };
         let js = build_unified_inject_js(
             cfg,
+            version,
             metrics.as_ref(),
             turn_progress.as_ref(),
             monitor_snap.as_ref(),
+            conv_id.as_deref(),
         );
-        if eval_cdp(&page.ws_url, &js).is_ok() {
+        if eval_cdp_config(&page.ws_url, &js, version).is_ok() && dict_synced && theme_synced {
             mounted += 1;
         }
     }
     Ok(format!("已向 {mounted} 个本地 Antigravity 窗口同步增强配置"))
 }
 
-/// 为单个 Antigravity 页面维持持久 CDP Runtime.addBinding("__agyToolkitFileAction") 监听（零轮询、<5ms 即时响应）
-fn run_file_action_ws_listener<F>(
-    ws_url: String,
-    enabled_flag: Arc<AtomicBool>,
-    active_set: Arc<Mutex<HashSet<String>>>,
-    get_custom_apps: Arc<F>,
-) where
-    F: Fn() -> Vec<CustomOpenApp> + Send + Sync + 'static,
-{
-    struct Guard {
-        ws_url: String,
-        active_set: Arc<Mutex<HashSet<String>>>,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if let Ok(mut set) = self.active_set.lock() {
-                set.remove(&self.ws_url);
-            }
-        }
-    }
-    let _guard = Guard {
-        ws_url: ws_url.clone(),
-        active_set,
-    };
+type CdpSocket = WebSocket<CdpDeadlineStream>;
 
-    let Ok((mut socket, _)) = connect(&ws_url) else {
-        return;
-    };
-
-    if let MaybeTlsStream::Plain(ref tcp) = socket.get_ref() {
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(1500)));
-    }
-
-    let mut msg_id: i64 = 1;
-    let init_cmds = [
-        json!({ "id": msg_id, "method": "Runtime.enable" }),
-        json!({
-            "id": msg_id + 1,
-            "method": "Runtime.addBinding",
-            "params": { "name": "__agyToolkitFileAction" }
-        }),
-    ];
-    msg_id += 2;
-    for cmd in init_cmds {
-        if socket.send(Message::Text(cmd.to_string().into())).is_err() {
-            return;
-        }
-    }
-
+fn bridge_command(
+    socket: &mut CdpSocket,
+    id: &mut u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    *id += 1;
+    socket.get_mut().deadline = Instant::now() + CDP_EVAL_TIMEOUT;
+    let cmd = json!({ "id": *id, "method": method, "params": params });
+    socket.send(Message::Text(cmd.to_string())).map_err(|e| e.to_string())?;
     loop {
-        if !enabled_flag.load(Ordering::Relaxed) {
-            let _ = socket.close(None);
-            break;
+        let msg = socket.read().map_err(|e| e.to_string())?;
+        let Message::Text(txt) = msg else { continue };
+        let Ok(response) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+        if response.get("id").and_then(|n| n.as_u64()) != Some(*id) {
+            // 初始化过程丢弃调用事件，防止隔离环境就绪之前触发操作。
+            continue;
         }
-        match socket.read() {
-            Ok(Message::Text(txt)) => {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                    continue;
-                };
-                if v.get("method").and_then(|m| m.as_str()) == Some("Runtime.bindingCalled")
-                    && v.pointer("/params/name").and_then(|n| n.as_str())
-                        == Some("__agyToolkitFileAction")
-                {
-                    let payload = v
-                        .pointer("/params/payload")
-                        .and_then(|p| p.as_str())
-                        .unwrap_or("");
-                    if let Ok(req) = serde_json::from_str::<FileActionRequest>(payload) {
-                        let req_id = req.id.unwrap_or(0);
-                        let custom_apps = get_custom_apps();
-                        let resp = file_opener::execute_file_action(&req, &custom_apps);
-                        if let Ok(resp_json) = serde_json::to_string(&resp) {
-                            let eval_expr = format!(
-                                "window.__agyToolkitFileMenu?.onActionResult?.({req_id}, {resp_json})"
-                            );
-                            let eval_cmd = json!({
-                                "id": msg_id,
-                                "method": "Runtime.evaluate",
-                                "params": {
-                                    "expression": eval_expr,
-                                    "returnByValue": false
-                                }
-                            });
-                            msg_id += 1;
-                            if socket
-                                .send(Message::Text(eval_cmd.to_string().into()))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
+        if let Some(err) = response.get("error").or_else(|| response.pointer("/result/exceptionDetails")) {
+            return Err(format!("文件桥接 CDP 指令 {method} 失败: {err}"));
+        }
+        return Ok(response);
+    }
+}
+
+fn authorized_file_request(
+    event: &serde_json::Value,
+    context_id: u64,
+    nonce: &str,
+) -> Option<FileActionRequest> {
+    if event.get("method")?.as_str()? != "Runtime.bindingCalled"
+        || event.pointer("/params/name")?.as_str()? != "__agyToolkitFileAction"
+        || event.pointer("/params/executionContextId")?.as_u64()? != context_id
+    {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct AuthorizedRequest {
+        nonce: String,
+        #[serde(flatten)]
+        action: FileActionRequest,
+    }
+    let payload = event.pointer("/params/payload")?.as_str()?;
+    let request: AuthorizedRequest = serde_json::from_str(payload).ok()?;
+    (request.nonce == nonce).then_some(request.action)
+}
+
+fn file_menu_apps(custom_apps: &[CustomOpenApp]) -> serde_json::Value {
+    let apps: Vec<_> = file_opener::detect_installed_apps(custom_apps)
+        .into_iter()
+        .map(|app| json!({ "id": app.id, "name": app.name, "icon": app.icon }))
+        .collect();
+    json!(apps)
+}
+
+fn run_file_action_ws_listener(
+    ws_url: &str,
+    port: u16,
+    is_enabled: impl Fn() -> bool,
+    get_custom_apps: impl Fn() -> Vec<CustomOpenApp>,
+) -> Result<(), String> {
+    let mut socket = connect_cdp(ws_url, Instant::now() + CDP_EVAL_TIMEOUT, Some(port))?;
+    let mut id = 0;
+    bridge_command(&mut socket, &mut id, "Page.enable", json!({}))?;
+    bridge_command(&mut socket, &mut id, "Runtime.enable", json!({}))?;
+    let tree = bridge_command(&mut socket, &mut id, "Page.getFrameTree", json!({}))?;
+    let frame_id = tree.pointer("/result/frameTree/frame/id").and_then(|v| v.as_str())
+        .ok_or_else(|| "文件桥接无法确认主帧".to_string())?;
+    let context = bridge_command(&mut socket, &mut id, "Page.createIsolatedWorld", json!({
+        "frameId": frame_id, "worldName": "AgyToolkitFileMenu",
+    }))?;
+    let context_id = context.pointer("/result/executionContextId").and_then(|v| v.as_u64())
+        .ok_or_else(|| "文件桥接无法确认隔离世界".to_string())?;
+    bridge_command(&mut socket, &mut id, "Runtime.addBinding", json!({
+        "name": "__agyToolkitFileAction", "executionContextId": context_id,
+    }))?;
+    bridge_command(&mut socket, &mut id, "Runtime.evaluate", json!({
+        "expression": FILE_CONTEXT_METADATA_JS, "returnByValue": true,
+    }))?;
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let mut apps = file_menu_apps(&get_custom_apps());
+    let expression = format!(
+        "({FILE_CONTEXT_MENU_JS})({}, {apps})",
+        json!(nonce)
+    );
+    bridge_command(&mut socket, &mut id, "Runtime.evaluate", json!({
+        "expression": expression, "contextId": context_id,
+    }))?;
+
+    let mut next_apps_check = Instant::now() + Duration::from_secs(3);
+    loop {
+        if HOST_EXITING.load(Ordering::SeqCst) || !is_enabled() {
+            let destroyed = bridge_command(&mut socket, &mut id, "Runtime.evaluate", json!({
+                "expression": "window.__agyToolkitFileMenu?.destroy?.()", "contextId": context_id,
+            }));
+            let _ = bridge_command(&mut socket, &mut id, "Runtime.evaluate", json!({
+                "expression": "window.__agyToolkitFileMetadata?.()",
+            }));
+            return destroyed.map(|_| ());
+        }
+        if Instant::now() >= next_apps_check {
+            let next_apps = file_menu_apps(&get_custom_apps());
+            if apps != next_apps {
+                id += 1;
+                let cmd = json!({
+                    "id": id, "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": format!("window.__agyToolkitFileMenu?.sync?.(true, {next_apps})"),
+                        "contextId": context_id,
+                    },
+                });
+                socket.get_mut().deadline = Instant::now() + CDP_EVAL_TIMEOUT;
+                socket.send(Message::Text(cmd.to_string())).map_err(|e| e.to_string())?;
+                apps = next_apps;
             }
-            Ok(Message::Ping(data)) => {
-                let _ = socket.send(Message::Pong(data));
-            }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(ref e))
-                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-            {
+            next_apps_check = Instant::now() + Duration::from_secs(3);
+        }
+        socket.get_mut().deadline = Instant::now() + Duration::from_millis(500);
+        let txt = match socket.read() {
+            Ok(Message::Text(txt)) => txt,
+            Ok(Message::Close(_)) => return Ok(()),
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+        match event.get("method").and_then(|v| v.as_str()) {
+            Some("Runtime.executionContextsCleared") => return Ok(()),
+            Some("Runtime.executionContextDestroyed")
+                if event.pointer("/params/executionContextId").and_then(|v| v.as_u64())
+                    == Some(context_id) => return Ok(()),
+            Some("Page.frameNavigated")
+                if event.pointer("/params/frame/id").and_then(|v| v.as_str()) == Some(frame_id)
+                    => return Ok(()),
+            _ => {}
+        }
+        if let Some(req) = authorized_file_request(&event, context_id, &nonce) {
+            if !is_enabled() || HOST_EXITING.load(Ordering::SeqCst) {
                 continue;
             }
-            Err(_) => break,
+            let req_id = req.id.unwrap_or(0);
+            let response = file_opener::execute_file_action(&req, &get_custom_apps());
+            let expression = format!(
+                "window.__agyToolkitFileMenu?.onActionResult?.({req_id}, {})", json!(response)
+            );
+            id += 1;
+            let cmd = json!({
+                "id": id, "method": "Runtime.evaluate",
+                "params": { "expression": expression, "contextId": context_id },
+            });
+            socket.get_mut().deadline = Instant::now() + CDP_EVAL_TIMEOUT;
+            socket.send(Message::Text(cmd.to_string())).map_err(|e| e.to_string())?;
         }
     }
 }
 
-/// 后台持久桥接守护循环：自动为所有 Antigravity 页面维护 __agyToolkitFileAction 实时绑定
+/// 后台维护专属隔离世界，主帧导航后由下一次发现重建通道。
 pub fn run_file_action_bridge_supervisor<FE, FA>(is_enabled: FE, get_custom_apps: FA)
 where
     FE: Fn() -> bool + Send + Sync + 'static,
     FA: Fn() -> Vec<CustomOpenApp> + Send + Sync + 'static,
 {
-    let enabled_flag = Arc::new(AtomicBool::new(false));
+    let is_enabled = Arc::new(is_enabled);
     let active_set: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let custom_apps_arc = Arc::new(get_custom_apps);
+    let custom_apps = Arc::new(get_custom_apps);
 
-    loop {
-        let on = is_enabled();
-        enabled_flag.store(on, Ordering::Relaxed);
-        if on {
-            if let Ok((_, pages)) = find_hub_pages() {
+    while !HOST_EXITING.load(Ordering::SeqCst) {
+        if is_enabled() {
+            if let Ok((port, pages)) = find_hub_pages() {
                 for page in pages {
                     let should_spawn = active_set
                         .lock()
-                        .map(|mut s| s.insert(page.ws_url.clone()))
+                        .map(|mut set| set.insert(page.ws_url.clone()))
                         .unwrap_or(false);
                     if should_spawn {
-                        let flag_clone = Arc::clone(&enabled_flag);
-                        let set_clone = Arc::clone(&active_set);
-                        let apps_clone = Arc::clone(&custom_apps_arc);
-                        let url = page.ws_url;
+                        let is_enabled = Arc::clone(&is_enabled);
+                        let active_set = Arc::clone(&active_set);
+                        let custom_apps = Arc::clone(&custom_apps);
                         std::thread::spawn(move || {
-                            run_file_action_ws_listener(url, flag_clone, set_clone, apps_clone);
+                            let _ = run_file_action_ws_listener(
+                                &page.ws_url, port, || is_enabled(), || custom_apps(),
+                            );
+                            if let Ok(mut set) = active_set.lock() {
+                                set.remove(&page.ws_url);
+                            }
                         });
                     }
                 }
@@ -2638,13 +3660,13 @@ where
     }
 }
 
-/// 纯 CDP 桥接处理页面中待翻译的思考过程块（100% 绕过页面 CSP/CORS，关闭开关时零请求）
-pub fn process_pending_thought_translations() -> Result<(), String> {
+/// 纯 CDP 桥接处理页面中待翻译的思考过程块（100% 绕过页面 CSP/CORS，支持批量翻译、多端点降级与错误回传）
+pub fn process_pending_thought_translations(proxy_url: Option<&str>) -> Result<(), String> {
     let (_, pages) = find_hub_pages()?;
     for page in pages {
         let Ok(res) = eval_cdp(
             &page.ws_url,
-            "window.__agyToolkitInjectV16?.drainPendingThoughts?.() || []",
+            "(window.__agyToolkitInjectV24 || window.__agyToolkitInjectV23 || window.__agyToolkitInjectV22)?.drainPendingThoughts?.() || []",
         ) else {
             continue;
         };
@@ -2654,24 +3676,28 @@ pub fn process_pending_thought_translations() -> Result<(), String> {
         if items.is_empty() {
             continue;
         }
-        let mut translated_map: HashMap<String, String> = HashMap::new();
+        let mut req_items: Vec<(String, String)> = Vec::with_capacity(items.len());
         for item in items {
             let sig = item.get("sig").and_then(|v| v.as_str()).unwrap_or("");
             let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if sig.is_empty() || text.is_empty() {
                 continue;
             }
-            if let Ok(zh) = translate::translate_thought_to_zh(sig, text) {
-                translated_map.insert(sig.to_string(), zh);
-            }
+            req_items.push((sig.to_string(), text.to_string()));
         }
-        if !translated_map.is_empty() {
-            if let Ok(map_json) = serde_json::to_string(&translated_map) {
-                let apply_js = format!(
-                    "window.__agyToolkitInjectV16?.applyThoughtTranslations?.({map_json})"
-                );
-                let _ = eval_cdp(&page.ws_url, &apply_js);
-            }
+        if req_items.is_empty() {
+            continue;
+        }
+        let batch_res = translate::translate_thoughts_batch(&req_items, proxy_url);
+        if !batch_res.translations.is_empty() || !batch_res.errors.is_empty() {
+            let map_json = serde_json::to_string(&batch_res.translations)
+                .unwrap_or_else(|_| "{}".to_string());
+            let err_json =
+                serde_json::to_string(&batch_res.errors).unwrap_or_else(|_| "{}".to_string());
+            let apply_js = format!(
+                "(window.__agyToolkitInjectV24 || window.__agyToolkitInjectV23 || window.__agyToolkitInjectV22)?.applyThoughtTranslations?.({map_json}, {err_json})"
+            );
+            let _ = eval_cdp(&page.ws_url, &apply_js);
         }
     }
     Ok(())

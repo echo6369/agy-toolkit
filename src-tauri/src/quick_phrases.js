@@ -32,7 +32,13 @@ function syncQuickPhrases(phrases, chinese) {
     const footer = card.querySelector(".agy-composer-footer");
     const host = footer?.firstElementChild;
     if (!host || !card.querySelector(editorSelector)) { old?.remove(); continue; }
-    if (old?.dataset.phraseSignature === signature && old.parentElement === host) continue;
+    if (old?.dataset.phraseSignature === signature && old.parentElement === host) {
+      const dock = host.querySelector("#agy-toolkit-footer-dock");
+      if (dock && old.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        host.append(old);
+      }
+      continue;
+    }
     old?.remove();
     const row = document.createElement("div");
     row.dataset.agytQuickPhrases = "";

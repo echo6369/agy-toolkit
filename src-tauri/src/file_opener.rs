@@ -32,8 +32,6 @@ pub struct FileActionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
 }
 
@@ -43,7 +41,6 @@ impl FileActionResponse {
             ok: true,
             message: Some(msg.into()),
             error: None,
-            content: None,
             resolved_path: None,
         }
     }
@@ -52,7 +49,6 @@ impl FileActionResponse {
             ok: false,
             message: None,
             error: Some(msg.into()),
-            content: None,
             resolved_path: None,
         }
     }
@@ -569,6 +565,9 @@ pub fn resolve_local_path(
     raw_input: &str,
     workspace_hint: Option<&str>,
 ) -> Result<(PathBuf, Option<u32>), String> {
+    if workspace_hint.is_some_and(is_blocked_unc) {
+        return Err("已拦截非本机远程 UNC 工作区路径".to_string());
+    }
     let mut s = raw_input.trim().to_string();
     if s.is_empty() || s.contains('\0') {
         return Err("文件路径为空或包含非法字符".to_string());
@@ -593,6 +592,10 @@ pub fn resolve_local_path(
         s = format!("file://{}", &s["vscode-file://vscode-app".len()..]);
     }
 
+    if is_blocked_unc(&s) {
+        return Err("已拦截非本机远程 UNC 路径".to_string());
+    }
+
     // 剥离 #L12-L34
     let mut line_start: Option<u32> = None;
     if let Some(hash_idx) = s.rfind('#') {
@@ -606,7 +609,8 @@ pub fn resolve_local_path(
     }
 
     // 处理 file:// URI
-    if s.to_lowercase().starts_with("file://") {
+    let is_file_uri = s.to_lowercase().starts_with("file://");
+    if is_file_uri {
         let mut rest = s[7..].to_string();
         if rest.to_lowercase().starts_with("localhost/") {
             rest = rest["localhost".len()..].to_string();
@@ -651,7 +655,7 @@ pub fn resolve_local_path(
     }
 
     let clean = s.trim().replace('/', "\\");
-    if clean.is_empty() {
+    if clean.is_empty() || clean.contains('\0') {
         return Err("无效的文件路径".to_string());
     }
     if is_blocked_unc(&clean) {
@@ -659,15 +663,18 @@ pub fn resolve_local_path(
     }
 
     let p = PathBuf::from(&clean);
-    let abs = if p.is_absolute()
-        || (clean.len() >= 2 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':')
-    {
+    if is_file_uri && !p.is_absolute() {
+        return Err("文件 URI 缺少绝对路径".to_string());
+    }
+    let abs = if p.is_absolute() {
         p
     } else if let Some(ws) = workspace_hint.filter(|w| !w.trim().is_empty()) {
-        let ws_clean = if ws.to_lowercase().starts_with("file://") {
-            resolve_local_path(ws, None)
-                .map(|(wp, _)| wp)
-                .unwrap_or_else(|_| PathBuf::from(ws))
+        let lower = ws.trim().to_lowercase();
+        let ws_clean = if ["file://", "antigravity-ide://file", "vscode-file://vscode-app"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            resolve_local_path(ws, None)?.0
         } else {
             PathBuf::from(ws.trim())
         };
@@ -676,12 +683,13 @@ pub fn resolve_local_path(
         p
     };
 
-    if !abs.exists() {
-        return Err(format!("文件或目录不存在: {}", abs.display()));
+    if is_blocked_unc(&abs.to_string_lossy()) {
+        return Err("已拦截非本机远程 UNC 路径".to_string());
     }
 
     // 规范化路径（去掉 Windows \\?\ 前缀，确保外部程序与资源管理器完全兼容）
-    let final_path = fs::canonicalize(&abs).unwrap_or(abs);
+    let final_path = fs::canonicalize(&abs)
+        .map_err(|e| format!("无法访问文件或目录 {}: {e}", abs.display()))?;
     let final_str = final_path.to_string_lossy();
     let normalized = if let Some(stripped) = final_str.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{stripped}"))
@@ -724,7 +732,25 @@ fn spawn_reveal_in_explorer(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_dangerous_file(target: &Path) -> bool {
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.split(':').next().unwrap_or_default().trim_end_matches([' ', '.']);
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(extension.to_ascii_lowercase().as_str(),
+        "exe" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" |
+        "wsh" | "msi" | "msp" | "scr" | "com" | "pif" | "lnk" | "hta" | "reg" | "cpl")
+}
+
+const UNSAFE_OPEN: &str = "已拦截高危文件关联，请在资源管理器中定位，或指定编辑器或 IDE 打开";
+
 fn spawn_open_default(target: &Path) -> Result<(), String> {
+    if is_dangerous_file(target) && !target.is_dir() {
+        return Err(UNSAFE_OPEN.to_string());
+    }
     let win_path = target.to_string_lossy().replace('/', "\\");
     // 使用 explorer.exe 打开目标文件/文件夹，会直接调用 Windows 文件关联的默认应用
     Command::new("explorer.exe")
@@ -755,21 +781,16 @@ fn spawn_open_with_dialog(target: &Path) -> Result<(), String> {
 }
 
 fn spawn_exe_or_script(exe_path: &str, args: &[String]) -> Result<(), String> {
-    let low = exe_path.to_lowercase();
-    if low.ends_with(".cmd") || low.ends_with(".bat") {
-        let mut cmd = hidden_command("cmd.exe");
-        cmd.arg("/C").arg(exe_path);
-        for a in args {
-            cmd.arg(a);
-        }
-        cmd.spawn()
-            .map_err(|e| format!("启动程序失败 ({exe_path}): {e}"))?;
+    // 由标准库处理 Windows 批处理脚本的参数转义，.cmd/.bat 启动时附加 CREATE_NO_WINDOW 避免闪现控制台黑框。
+    let low = exe_path.to_ascii_lowercase();
+    let mut cmd = if low.ends_with(".cmd") || low.ends_with(".bat") {
+        hidden_command(exe_path)
     } else {
         Command::new(exe_path)
-            .args(args)
-            .spawn()
-            .map_err(|e| format!("启动程序失败 ({exe_path}): {e}"))?;
-    }
+    };
+    cmd.args(args)
+        .spawn()
+        .map_err(|e| format!("启动程序失败 ({exe_path}): {e}"))?;
     Ok(())
 }
 
@@ -788,6 +809,9 @@ fn spawn_open_with_app(
         return Ok("已在文件资源管理器中打开".to_string());
     }
     if app_id == "open-with-dialog" {
+        if is_dangerous_file(target) && !target.is_dir() {
+            return Err(UNSAFE_OPEN.to_string());
+        }
         spawn_open_with_dialog(target)?;
         return Ok("已打开系统「选择应用」窗口".to_string());
     }
@@ -807,6 +831,11 @@ fn spawn_open_with_app(
             .map(|p| p.to_string_lossy().replace('/', "\\"))
             .unwrap_or_else(|| win_path.clone())
     };
+
+    let is_editor = matches!(app.kind.as_str(), "editor" | "vscode" | "jetbrains" | "sublime" | "notepadpp");
+    if !is_editor && is_dangerous_file(target) && !target.is_dir() {
+        return Err(UNSAFE_OPEN.to_string());
+    }
 
     match app.kind.as_str() {
         "vscode" => {
@@ -928,54 +957,138 @@ fn handle_copy_content(target: &Path) -> FileActionResponse {
     if meta.len() > MAX_BYTES {
         return FileActionResponse::err("文件超过 2MB，跳过直接复制内容");
     }
-    let bytes = match fs::read(target) {
+    use std::io::Read;
+    let bytes = match fs::File::open(target).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }) {
         Ok(b) => b,
         Err(e) => return FileActionResponse::err(format!("读取文件失败: {e}")),
     };
-    let probe = &bytes[..bytes.len().min(4096)];
-    if probe.contains(&0) {
+    if bytes.len() as u64 > MAX_BYTES {
+        return FileActionResponse::err("文件超过 2MB，跳过直接复制内容");
+    }
+    if bytes.contains(&0) {
         return FileActionResponse::err("二进制文件无法作为文本复制");
     }
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    FileActionResponse {
-        ok: true,
-        message: Some("已复制文件内容".to_string()),
-        error: None,
-        content: Some(text),
-        resolved_path: Some(target.to_string_lossy().to_string()),
+    match copy_to_system_clipboard(&String::from_utf8_lossy(&bytes)) {
+        Ok(()) => FileActionResponse::ok_msg("已复制文件内容"),
+        Err(e) => FileActionResponse::err(e),
     }
+}
+
+#[cfg(windows)]
+fn copy_to_system_clipboard(text: &str) -> Result<(), String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        // EmptyClipboard 需要调用方持有窗口，使用不可见的消息窗口作为所有者。
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+            0, 0, 0, 0, HWND_MESSAGE, None, None, None,
+        ).map_err(|e| format!("创建剪贴板窗口失败: {e}"))?;
+        let result = (|| -> windows::core::Result<()> {
+            OpenClipboard(owner)?;
+            let write = (|| -> windows::core::Result<()> {
+                let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>())?;
+                let address = GlobalLock(memory).cast::<u16>();
+                let transfer = if address.is_null() {
+                    Err(windows::core::Error::from_win32())
+                } else {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), address, wide.len());
+                    let _ = GlobalUnlock(memory);
+                    EmptyClipboard().and_then(|()| {
+                        SetClipboardData(CF_UNICODETEXT, HANDLE(memory.0)).map(|_| ())
+                    })
+                };
+                if transfer.is_err() {
+                    let _ = GlobalFree(memory);
+                }
+                transfer
+            })();
+            let _ = CloseClipboard();
+            write
+        })();
+        let _ = DestroyWindow(owner);
+        result.map_err(|e| format!("写入系统剪贴板失败: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_to_system_clipboard(_: &str) -> Result<(), String> {
+    Err("当前仅支持 Windows 系统剪贴板".to_string())
+}
+
+#[cfg(windows)]
+fn save_as_with_dialog(source: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::{w, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetSaveFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_NOCHANGEDIR,
+        OFN_NODEREFERENCELINKS, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    };
+    let mut buffer = vec![0u16; 32768];
+    if let Some(name) = source.file_name() {
+        for (slot, ch) in buffer.iter_mut().take(32767).zip(name.encode_wide()) {
+            *slot = ch;
+        }
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: w!("所有文件 (*.*)\0*.*\0"),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: w!("另存为 - AgyToolkit"),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR |
+            OFN_NODEREFERENCELINKS | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        let error = unsafe { CommDlgExtendedError() }.0;
+        return if error == 0 { Ok(()) } else { Err(format!("打开「另存为」失败: {error}")) };
+    }
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let destination = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+    if destination.exists() {
+        if let (Ok(src_canon), Ok(dst_canon)) = (fs::canonicalize(source), fs::canonicalize(&destination)) {
+            if src_canon == dst_canon {
+                return Ok(());
+            }
+        }
+    }
+    fs::copy(source, destination).map(|_| ()).map_err(|e| format!("另存为失败: {e}"))
 }
 
 fn handle_save_as(target: &Path) -> FileActionResponse {
     if target.is_dir() {
         return FileActionResponse::err("文件夹不支持「另存为」");
     }
-    let src = target.to_path_buf();
-    let file_name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string())
-        .replace('\'', "''");
-    let src_escaped = src.to_string_lossy().replace('\'', "''");
-
-    // 在独立线程中弹出 Windows 原生 SaveFileDialog，避免阻塞 CDP 事件循环
-    std::thread::spawn(move || {
-        let ps = format!(
-            r#"Add-Type -AssemblyName System.Windows.Forms;
-$dlg = New-Object System.Windows.Forms.SaveFileDialog;
-$dlg.FileName = '{file_name}';
-$dlg.Filter = 'All Files (*.*)|*.*';
-$dlg.Title = '另存为 - AgyToolkit';
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Copy-Item -LiteralPath '{src_escaped}' -Destination $dlg.FileName -Force
-}}"#
-        );
-        let _ = hidden_command("powershell.exe")
-            .args(["-NoProfile", "-STA", "-Command", &ps])
-            .output();
-    });
-
-    FileActionResponse::ok_msg("已打开「另存为」保存窗口")
+    #[cfg(windows)]
+    {
+        let source = target.to_path_buf();
+        std::thread::spawn(move || {
+            if let Err(err) = save_as_with_dialog(&source) {
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+                let message: Vec<_> = err.encode_utf16().chain(Some(0)).collect();
+                unsafe { MessageBoxW(None, PCWSTR(message.as_ptr()), w!("AgyToolkit"), MB_ICONERROR) };
+            }
+        });
+        FileActionResponse::ok_msg("已打开「另存为」保存窗口")
+    }
+    #[cfg(not(windows))]
+    FileActionResponse::err("当前仅支持 Windows「另存为」")
 }
 
 /// 统一执行来自 Antigravity 页面右键菜单的本地文件操作
@@ -1032,6 +1145,36 @@ pub fn execute_file_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_remote_workspace_before_path_resolution() {
+        for workspace in [
+            r"\\server\share",
+            "file://server/share",
+            "antigravity-ide://file////server/share",
+            "vscode-file://vscode-app/%5C%5Cserver/share",
+        ] {
+            let error = resolve_local_path("README.md", Some(workspace)).unwrap_err();
+            assert!(error.contains("UNC"), "{workspace}: {error}");
+        }
+        assert!(resolve_local_path("README.md", Some("file://")).is_err());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let (file, line) = resolve_local_path("README.md:42", root.to_str()).unwrap();
+        assert!(file.ends_with("README.md"));
+        assert_eq!(line, Some(42));
+    }
+
+    #[test]
+    fn dangerous_extensions_are_blocked_before_default_launch() {
+        for name in ["a.ExE", "b.cmd", "c.ps1", "link.LNK", "a.Js. ", "a.reg:stream"] {
+            assert!(is_dangerous_file(Path::new(name)), "{name}");
+            assert_eq!(spawn_open_default(Path::new(name)).unwrap_err(), UNSAFE_OPEN);
+            assert_eq!(spawn_open_with_app(Path::new(name), "default", None, &[]).unwrap_err(), UNSAFE_OPEN);
+        }
+        assert!(!is_dangerous_file(Path::new("script.cmd.txt")));
+        assert!(serde_json::to_value(FileActionResponse::ok_msg("已复制文件内容"))
+            .unwrap().get("content").is_none());
+    }
 
     #[test]
     fn test_resolve_file_uri_and_line_and_unc_block() {

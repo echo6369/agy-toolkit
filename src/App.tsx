@@ -9,6 +9,7 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
+import { version } from "../src-tauri/tauri.conf.json";
 import { api } from "./api";
 import type { EnhancementConfig, TabKey } from "./types";
 import { useI18n } from "./i18n";
@@ -114,14 +115,21 @@ export default function App() {
     { key: "status", label: t.app.navStatus, icon: <Activity size={16} /> },
   ];
 
+  const xmasPreset = savedConfig?.christmasThemeEnabled
+    ? savedConfig.christmasThemePreset || "aurora"
+    : undefined;
+
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-xmas-preset={xmasPreset}>
+      {xmasPreset && (
+        <div className="toolkit-xmas-aurora" aria-hidden="true" />
+      )}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-badge">A</div>
           <div>
             <div className="brand-title">AgyToolkit</div>
-            <div className="brand-sub">{t.app.brandSub}</div>
+            <div className="brand-sub">{t.app.brandSub} v{version}</div>
           </div>
         </div>
 

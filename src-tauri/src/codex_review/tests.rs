@@ -440,3 +440,45 @@ fn provider_credentials_stay_private_and_bound_to_the_saved_url() {
     write_config(dir.path(), ConfigChange::Save {revision:saved.config.revision.unwrap(),changes:reset.as_object().unwrap().clone()}).unwrap();
     assert!(!fs::read_to_string(dir.path().join("config.json")).unwrap().contains("apiCredential"));
 }
+
+#[test]
+fn config_validates_reuse_thread_and_ephemeral_threads_values() {
+    let dir = TempDir::new();
+    let saved = write_config(
+        dir.path(),
+        ConfigChange::Save {
+            revision: "missing".into(),
+            changes: json!({"reuseThread": false, "ephemeralThreads": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.config.values["reuseThread"], false);
+    assert_eq!(saved.config.values["ephemeralThreads"], true);
+
+    let rev = saved.config.revision.unwrap();
+    let bad = write_config(
+        dir.path(),
+        ConfigChange::Save {
+            revision: rev.clone(),
+            changes: json!({"reuseThread": "yes"}).as_object().unwrap().clone(),
+        },
+    );
+    assert!(bad.is_err());
+
+    let cleared = write_config(
+        dir.path(),
+        ConfigChange::Save {
+            revision: rev,
+            changes: json!({"reuseThread": null, "ephemeralThreads": null})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    )
+    .unwrap();
+    assert!(!cleared.config.values.contains_key("reuseThread"));
+    assert!(!cleared.config.values.contains_key("ephemeralThreads"));
+}

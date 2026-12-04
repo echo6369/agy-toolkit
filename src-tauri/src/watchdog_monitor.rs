@@ -582,6 +582,7 @@ fn global_monitor() -> &'static Mutex<WatchdogMonitor> {
 pub fn poll_all_running_sessions(
     cfg: &EnhancementConfig,
     page_reports: &[PageWatchdogReport],
+    is_current: impl FnOnce() -> bool,
 ) -> (WatchdogMonitorSnapshot, Vec<StallAlert>) {
     let db_running = usage::list_running_conversations();
     let now = Instant::now();
@@ -589,6 +590,9 @@ pub fn poll_all_running_sessions(
     let Ok(mut guard) = global_monitor().lock() else {
         return (WatchdogMonitorSnapshot::default(), Vec::new());
     };
+    if !is_current() {
+        return (guard.snapshot(), Vec::new());
+    }
     guard.poll_with_inputs(
         now,
         now_epoch_ms,

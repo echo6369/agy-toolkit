@@ -1,13 +1,24 @@
 use crate::models::{HourlyBucket, ModelPrice, UsageCallRecord, UsageDashboard};
-use chrono::{DateTime, Local, TimeZone, Timelike};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    directories::UserDirs::new().map(|u| u.home_dir().to_path_buf())
+}
 
 fn antigravity_home_dir() -> Option<PathBuf> {
-    let home = directories::UserDirs::new()?.home_dir().to_path_buf();
+    let home = user_home_dir()?;
     let dir = home.join(".gemini").join("antigravity");
     if dir.exists() {
         Some(dir)
@@ -25,6 +36,37 @@ fn conversations_dir() -> Option<PathBuf> {
     }
 }
 
+fn codex_sessions_dir() -> Option<PathBuf> {
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(codex_home).join("sessions");
+        if dir.exists() {
+            return Some(dir);
+        }
+    }
+    let dir = user_home_dir()?.join(".codex").join("sessions");
+    if dir.exists() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn bridge_usage_file() -> Option<PathBuf> {
+    let base = if let Some(state_dir) =
+        std::env::var_os("AGY_CODEX_STATE_DIR").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(state_dir)
+    } else {
+        user_home_dir()?.join(".agy-codex-bridge")
+    };
+    let path = base.join("usage.jsonl");
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 /// 从本地 conversation_summaries.db 只读提取的运行中顶层会话摘要
 #[derive(Debug, Clone)]
 pub struct RunningConversationSummary {
@@ -33,13 +75,13 @@ pub struct RunningConversationSummary {
     pub project_id: String,
 }
 
-fn parse_summary_utc_ts(raw: &str) -> Option<i64> {
+fn parse_summary_utc_ts_ms(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp());
+        return Some(dt.timestamp_millis());
     }
     // 兼容 SQLite 格式 "2026-11-27 09:03:03.7265181+00:00"
     let normalized = if trimmed.len() >= 19 && trimmed.as_bytes()[10] == b' ' {
@@ -50,15 +92,15 @@ fn parse_summary_utc_ts(raw: &str) -> Option<i64> {
         trimmed.to_string()
     };
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&normalized) {
-        return Some(dt.timestamp());
+        return Some(dt.timestamp_millis());
     }
-    if trimmed.len() >= 19 {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&trimmed[..19], "%Y-%m-%d %H:%M:%S")
-        {
-            return Some(naive.and_utc().timestamp());
-        }
-    }
-    None
+    chrono::NaiveDateTime::parse_from_str(trimmed.get(..19)?, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|naive| naive.and_utc().timestamp_millis())
+}
+
+fn parse_summary_utc_ts(raw: &str) -> Option<i64> {
+    parse_summary_utc_ts_ms(raw).map(|ms| ms.div_euclid(1000))
 }
 
 /// 只读扫描 ~/.gemini/antigravity/conversation_summaries.db，返回当前处于运行态的顶层会话（排除子智能体与超过 6 小时的陈旧残留）
@@ -168,6 +210,26 @@ pub fn lookup_conversation_run_status(conv_id: &str) -> DbConversationStatus {
     }
 }
 
+/// The current project and actual working directories can differ between worktrees.
+pub fn watchdog_workspace(cid: &str) -> Option<Value> {
+    uuid::Uuid::parse_str(cid).ok()?;
+    let home = antigravity_home_dir()?;
+    let conn = Connection::open_with_flags(home.join("conversation_summaries.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let (project, uris, status, killed, turn): (String, String, String, bool, i64) = conn.query_row(
+        "SELECT project_id, workspace_uris, status, killed, last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?1",
+        [cid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    ).ok()?;
+    let mut folders: Vec<String> = serde_json::from_str(&uris).ok()?;
+    folders.sort();
+    let transcript = home.join("brain").join(cid).join(".system_generated/logs/transcript.jsonl");
+    Some(serde_json::json!({
+        "id": cid, "project": project, "folders": folders, "turn": turn,
+        "idle": killed || status == "CASCADE_RUN_STATUS_IDLE",
+        "transcript": transcript.is_file().then_some(transcript)
+    }))
+}
+
 /// 按会话 ID 从 conversation_summaries.db 只读查询会话标题
 pub fn lookup_conversation_title(conv_id: &str) -> Option<String> {
     if conv_id.is_empty() {
@@ -196,23 +258,22 @@ pub fn lookup_conversation_title(conv_id: &str) -> Option<String> {
 }
 
 pub fn latest_usage_mtime() -> Option<String> {
-    let dir = conversations_dir()?;
-    let mut newest: Option<std::time::SystemTime> = None;
-    for entry in fs::read_dir(&dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("db") {
-            continue;
-        }
-        if let Ok(m) = fs::metadata(&p).and_then(|md| md.modified()) {
-            if newest.map(|n| m > n).unwrap_or(true) {
-                newest = Some(m);
-            }
-        }
-    }
-    newest.map(|t| {
+    latest_conversation_db_mtime(&conversations_dir()?).map(|t| {
         let dt: DateTime<Local> = DateTime::from(t);
         dt.format("%Y-%m-%d %H:%M:%S").to_string()
     })
+}
+
+fn latest_conversation_db_mtime(dir: &Path) -> Option<SystemTime> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("db"))
+        .filter_map(|entry| {
+            let metadata = fs::metadata(entry.path()).ok()?;
+            metadata.is_file().then_some(metadata)?.modified().ok()
+        })
+        .max()
 }
 
 // ===== 轻量只读 Protobuf Wire 解析器 =====
@@ -312,7 +373,7 @@ fn parse_timestamp_sec(buf: &[u8]) -> Option<i64> {
     None
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct ParsedUsage {
     input_tokens: u64,
     output_tokens: u64,
@@ -323,8 +384,11 @@ struct ParsedUsage {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveMetrics {
+    pub conversation_id: String,
     pub model: String,
     pub tps: Option<f64>,
+    /// 最近一轮请求的首字响应延迟（秒，TTFT）
+    pub ttft_sec: Option<f64>,
     /// 整个会话累计缓存命中率（%）
     pub cache_hit_pct: Option<f64>,
     /// 最近一轮请求的缓存命中率（%，便于第一时间察觉缓存失效）
@@ -808,38 +872,24 @@ fn calc_cost_usd(u: &ParsedUsage, price: &ModelPrice) -> f64 {
     in_cost + out_cost + cache_read_cost + cache_write_cost
 }
 
-/// 读取指定会话（或最新活跃会话）的实时指标：
+/// 只读取指定会话的实时指标：
 /// - 缓存命中率同时提供「整个会话累计」与「最近一轮」
 /// - 内置按 (db路径, 文件大小, 修改时间) 的内存缓存，避免 5 秒心跳重复全表扫描
-pub fn read_live_metrics(conv_id: Option<&str>) -> Option<LiveMetrics> {
+pub fn read_live_metrics(conv_id: &str) -> Option<LiveMetrics> {
+    read_live_metrics_from_dir(&conversations_dir()?, conv_id)
+}
+
+fn read_live_metrics_from_dir(dir: &Path, conv_id: &str) -> Option<LiveMetrics> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, LiveMetrics)>>> = OnceLock::new();
 
-    let dir = conversations_dir()?;
-    let target_db = if let Some(cid) = conv_id {
-        let exact = dir.join(format!("{cid}.db"));
-        if exact.exists() {
-            Some(exact)
-        } else {
-            None
-        }
-    } else {
-        None
+    if conv_id.is_empty()
+        || !conv_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
     }
-    .or_else(|| {
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-        for entry in fs::read_dir(&dir).ok()?.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("db") {
-                continue;
-            }
-            if let Ok(m) = fs::metadata(&p).and_then(|md| md.modified()) {
-                if newest.as_ref().map(|(t, _)| m > *t).unwrap_or(true) {
-                    newest = Some((m, p));
-                }
-            }
-        }
-        newest.map(|(_, p)| p)
-    })?;
+    let target_db = dir.join(format!("{conv_id}.db"));
 
     // 检查文件指纹（包含 .db-wal 修改时间，避免 WAL 模式下漏刷新）
     let meta = fs::metadata(&target_db).ok()?;
@@ -920,8 +970,10 @@ pub fn read_live_metrics(conv_id: Option<&str>) -> Option<LiveMetrics> {
     };
 
     let result = LiveMetrics {
+        conversation_id: conv_id.to_string(),
         model: rec.model,
         tps,
+        ttft_sec: rec.ttft_sec,
         cache_hit_pct,
         last_turn_cache_hit_pct,
         session_calls,
@@ -1031,7 +1083,8 @@ fn scan_single_db(
         out.push(UsageCallRecord {
             id: format!("{conv_id}:{idx}"),
             conversation_id: conv_id.clone(),
-            workspace: "会话日志".to_string(),
+            source: "agy".to_string(),
+            workspace: "AGY 会话".to_string(),
             timestamp,
             time_text,
             time_uncertain,
@@ -1048,13 +1101,678 @@ fn scan_single_db(
     out
 }
 
-pub fn build_usage_dashboard(
-    range: &str,
-    model_filter: Option<&str>,
+#[derive(Default, Clone, Copy)]
+struct CodexRawTokens {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+}
+
+impl CodexRawTokens {
+    fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let input_tokens = obj
+            .get("input_tokens")
+            .or_else(|| obj.get("inputTokens"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let cached_input_tokens = obj
+            .get("cached_input_tokens")
+            .or_else(|| obj.get("cachedInputTokens"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let cache_write_input_tokens = obj
+            .get("cache_write_input_tokens")
+            .or_else(|| obj.get("cacheWriteInputTokens"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let output_tokens = obj
+            .get("output_tokens")
+            .or_else(|| obj.get("outputTokens"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let total_tokens = obj
+            .get("total_tokens")
+            .or_else(|| obj.get("totalTokens"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(input_tokens.saturating_add(output_tokens));
+        if total_tokens == 0
+            && input_tokens == 0
+            && output_tokens == 0
+            && cached_input_tokens == 0
+            && cache_write_input_tokens == 0
+        {
+            return None;
+        }
+        Some(Self {
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            output_tokens,
+            total_tokens,
+        })
+    }
+
+    fn diff_from(self, prev: Self) -> Self {
+        let input_tokens = self.input_tokens.saturating_sub(prev.input_tokens);
+        let cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_sub(prev.cached_input_tokens);
+        let cache_write_input_tokens = self
+            .cache_write_input_tokens
+            .saturating_sub(prev.cache_write_input_tokens);
+        let output_tokens = self.output_tokens.saturating_sub(prev.output_tokens);
+        let total_tokens = self
+            .total_tokens
+            .saturating_sub(prev.total_tokens);
+        Self {
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            output_tokens,
+            total_tokens,
+        }
+    }
+
+    fn has_any(self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cached_input_tokens > 0
+            || self.cache_write_input_tokens > 0
+            || self.total_tokens > 0
+    }
+
+    /// OpenAI / Codex 的 input_tokens 已包含 cached_input_tokens 与 cache_write_input_tokens，
+    /// 这里统一换算为与 AgyToolkit 一致的纯新增输入口径，避免缓存命中被重复计算。
+    fn to_parsed_usage(self) -> ParsedUsage {
+        let uncached_input = self
+            .input_tokens
+            .saturating_sub(self.cached_input_tokens)
+            .saturating_sub(self.cache_write_input_tokens);
+        ParsedUsage {
+            input_tokens: uncached_input,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_input_tokens,
+        }
+    }
+}
+
+fn format_local_hms(ts: i64) -> String {
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "时间无法确认".to_string())
+}
+
+struct LegacyBridgeCall {
+    timestamp_ms: i64,
+    model: Option<String>,
+    usage: ParsedUsage,
+}
+
+#[derive(Default)]
+struct BridgeTurnIndex {
+    turns: HashMap<String, HashSet<String>>,
+    legacy_calls: HashMap<String, Vec<LegacyBridgeCall>>,
+}
+
+impl BridgeTurnIndex {
+    fn insert(&mut self, thread_id: &str, turn_id: Option<&str>, row: &serde_json::Map<String, Value>) {
+        if thread_id.is_empty() {
+            return;
+        }
+        if let Some(turn_id) = turn_id.map(str::trim).filter(|id| !id.is_empty()) {
+            self.turns
+                .entry(thread_id.to_string())
+                .or_default()
+                .insert(turn_id.to_string());
+        } else if let Some(timestamp_ms) = row.get("timestamp").and_then(Value::as_str)
+            .and_then(parse_summary_utc_ts_ms)
+        {
+            let usage = bridge_call_usage(row);
+            if usage != ParsedUsage::default() {
+                self.legacy_calls.entry(thread_id.to_string()).or_default().push(LegacyBridgeCall {
+                    timestamp_ms,
+                    model: row.get("model").and_then(Value::as_str).map(str::trim)
+                        .filter(|model| !model.is_empty() && *model != "codex").map(str::to_owned),
+                    usage,
+                });
+            }
+        }
+    }
+
+    fn covers_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
+        turn_id.is_some_and(|id| self.turns.get(session_id).is_some_and(|turns| turns.contains(id)))
+    }
+
+    fn covers(&self, session_id: &str, event: &CodexUsageEvent, matched_legacy: &mut HashSet<usize>) -> bool {
+        if self.covers_turn(session_id, event.turn_id.as_deref()) {
+            return true;
+        }
+        let Some(calls) = self.legacy_calls.get(session_id) else { return false };
+        // 旧账本记录的是桥接收到用量的时间。允许 5 秒传递误差，且每笔仅匹配一次。
+        let nearest = calls.iter().enumerate().filter_map(|(index, call)| {
+            let delay = event.timestamp_ms.abs_diff(call.timestamp_ms);
+            (delay <= 5_000
+                && event.turn_started_ms.is_none_or(|started| started <= call.timestamp_ms)
+                && !matched_legacy.contains(&index)
+                && call.usage == event.usage
+                && call.model.as_deref().is_none_or(|model| model.eq_ignore_ascii_case(&event.model)))
+                .then_some((delay, index))
+        }).min();
+        nearest.is_some_and(|(_, index)| matched_legacy.insert(index))
+    }
+}
+
+fn bridge_call_usage(row: &serde_json::Map<String, Value>) -> ParsedUsage {
+    let tokens = |key| row.get(key).and_then(Value::as_u64).unwrap_or(0);
+    ParsedUsage {
+        input_tokens: tokens("inputTokens"),
+        output_tokens: tokens("outputTokens"),
+        cache_read_tokens: tokens("cacheReadTokens"),
+        cache_write_tokens: tokens("cacheWriteTokens"),
+    }
+}
+
+/// 索引覆盖整份账本，用量记录按查询时段生成。
+fn scan_bridge_usage_file(
+    path: &Path,
+    mut turn_index: Option<&mut BridgeTurnIndex>,
+    record_params: Option<(i64, &HashMap<String, ModelPrice>)>,
+) -> (Vec<UsageCallRecord>, usize) {
+    let mut records = Vec::new();
+    let mut scanned_entries = 0usize;
+
+    let Ok(file) = File::open(path) else {
+        return (records, scanned_entries);
+    };
+    let reader = BufReader::new(file);
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        scanned_entries += 1;
+
+        let thread_id = obj
+            .get("threadId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if let Some(index) = turn_index.as_deref_mut() {
+            index.insert(thread_id, obj.get("turnId").and_then(Value::as_str), obj);
+        }
+        let Some((since_ts, prices)) = record_params else {
+            continue;
+        };
+
+        let ts_opt = obj
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_summary_utc_ts);
+        let Some(ts) = ts_opt else {
+            continue;
+        };
+        if ts < since_ts {
+            continue;
+        }
+
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex")
+            .to_string();
+        let usage = bridge_call_usage(obj);
+        if usage == ParsedUsage::default() {
+            continue;
+        }
+        let price = resolve_price(&model, prices);
+        let cost_usd = calc_cost_usd(&usage, price);
+        let job_id = obj
+            .get("jobId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("bridge");
+        let conversation_id = if thread_id.is_empty() { job_id } else { thread_id };
+
+        records.push(UsageCallRecord {
+            id: format!("bridge:{job_id}:{line_idx}"),
+            conversation_id: conversation_id.to_string(),
+            source: "codex_bridge".to_string(),
+            workspace: "Codex 协同".to_string(),
+            timestamp: ts,
+            time_text: format_local_hms(ts),
+            time_uncertain: false,
+            model,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            cost_usd,
+            tps: None,
+            ttft_sec: None,
+        });
+    }
+
+    (records, scanned_entries)
+}
+
+fn collect_codex_rollout_files(dir: &Path, since_ts: i64, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_codex_rollout_files(&p, since_ts, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            if since_ts > 0 {
+                let mtime = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if mtime > 0 && mtime < since_ts {
+                    continue;
+                }
+            }
+            out.push(p);
+        }
+    }
+}
+
+struct CodexUsageEvent {
+    line_idx: usize,
+    turn_id: Option<Arc<str>>,
+    turn_started_ms: Option<i64>,
+    model: Arc<str>,
+    timestamp_ms: i64,
+    usage: ParsedUsage,
+    tps: Option<f64>,
+    ttft_sec: Option<f64>,
+}
+
+struct CodexRollout {
+    session_id: String,
+    events: Vec<CodexUsageEvent>,
+}
+
+struct CachedCodexRollout {
+    stamp: (u64, SystemTime),
+    rollout: Arc<CodexRollout>,
+}
+
+static CODEX_ROLLOUT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCodexRollout>>> = OnceLock::new();
+
+fn codex_rollout_stamp(file: &File) -> Option<(u64, SystemTime)> {
+    let metadata = file.metadata().ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+fn load_codex_rollout(path: &Path) -> Option<Arc<CodexRollout>> {
+    let file = File::open(path).ok()?;
+    let stamp = codex_rollout_stamp(&file);
+    let cache = CODEX_ROLLOUT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock() {
+        if let Some(cached) = entries.get(path).filter(|entry| Some(entry.stamp) == stamp) {
+            return Some(Arc::clone(&cached.rollout));
+        }
+    }
+
+    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex");
+    let rollout = Arc::new(parse_codex_rollout(BufReader::new(&file), file_stem));
+    // 写入中的文件可能在读取期间增长，下次刷新时重新读取。
+    if let Some(stamp) = stamp.filter(|&before| codex_rollout_stamp(&file) == Some(before)) {
+        if let Ok(mut entries) = cache.lock() {
+            entries.insert(
+                path.to_path_buf(),
+                CachedCodexRollout {
+                    stamp,
+                    rollout: Arc::clone(&rollout),
+                },
+            );
+        }
+    }
+    Some(rollout)
+}
+
+fn scan_single_codex_rollout(
+    path: &Path,
+    since_ts: i64,
     prices: &HashMap<String, ModelPrice>,
-) -> Result<UsageDashboard, String> {
-    let now = Local::now();
-    let (since_ts, range_label) = match range {
+    turn_index: &BridgeTurnIndex,
+) -> Vec<UsageCallRecord> {
+    let Some(rollout) = load_codex_rollout(path) else {
+        return Vec::new();
+    };
+    let session_id = &rollout.session_id;
+    let mut matched_legacy = HashSet::new();
+    rollout
+        .events
+        .iter()
+        .filter(|event| {
+            let covered = turn_index.covers(session_id, event, &mut matched_legacy);
+            event.timestamp_ms.div_euclid(1_000) >= since_ts && !covered
+        })
+        .map(|event| UsageCallRecord {
+            id: format!("codex:{session_id}:{}", event.line_idx),
+            conversation_id: session_id.clone(),
+            source: "codex_session".to_string(),
+            workspace: "Codex 会话".to_string(),
+            timestamp: event.timestamp_ms.div_euclid(1_000),
+            time_text: format_local_hms(event.timestamp_ms.div_euclid(1_000)),
+            time_uncertain: false,
+            model: event.model.to_string(),
+            input_tokens: event.usage.input_tokens,
+            output_tokens: event.usage.output_tokens,
+            cache_read_tokens: event.usage.cache_read_tokens,
+            cache_write_tokens: event.usage.cache_write_tokens,
+            cost_usd: calc_cost_usd(&event.usage, resolve_price(&event.model, prices)),
+            tps: event.tps,
+            ttft_sec: event.ttft_sec,
+        })
+        .collect()
+}
+
+/// Codex rollout 单次请求耗时估算边界（防跨挂机/休眠与极低输出失真）
+const CODEX_MIN_VALID_LATENCY_MS: i64 = 150;
+const CODEX_MAX_VALID_LATENCY_MS: i64 = 600_000;
+const CODEX_MIN_TPS_OUTPUT_TOKENS: u64 = 200;
+const CODEX_MAX_REASONABLE_TPS: f64 = 2000.0;
+
+fn parse_codex_rollout(reader: impl BufRead, file_stem: &str) -> CodexRollout {
+    let mut events = Vec::new();
+    let mut session_id = file_stem.to_string();
+    let mut current_turn_id = None;
+    let mut turn_started_ms = None;
+    let mut current_model = Arc::<str>::from("codex");
+    let mut prev_total: Option<CodexRawTokens> = None;
+
+    // 跟踪单次模型请求的起止与首个输出项时间（毫秒），用于估算 TTFT 与平均速度
+    let mut req_start_ms: Option<i64> = None;
+    let mut first_output_ms: Option<i64> = None;
+    let mut response_end_ms: Option<i64> = None;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 先做轻量字符串过滤，跳过大量 tool output / delta 行，极大降低解析开销
+        let is_meta = trimmed.contains("\"session_meta\"");
+        let is_turn_ctx = trimmed.contains("\"turn_context\"");
+        let is_token_count = trimmed.contains("\"token_count\"");
+        let is_token_usage_record = trimmed.contains("\"token_usage_record\"");
+        let is_task_started = trimmed.contains("\"task_started\"");
+        let is_timing_item = trimmed.contains("\"item_completed\"")
+            && (trimmed.contains("\"Reasoning\"")
+                || trimmed.contains("\"AgentMessage\"")
+                || trimmed.contains("\"UserMessage\""));
+        if !is_meta
+            && !is_turn_ctx
+            && !is_token_count
+            && !is_token_usage_record
+            && !is_task_started
+            && !is_timing_item
+        {
+            continue;
+        }
+
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(row_type) = val.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let row_ts_ms = val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_summary_utc_ts_ms);
+
+        if row_type == "session_meta" {
+            if let Some(payload) = val.get("payload").and_then(|v| v.as_object()) {
+                if let Some(sid) = payload
+                    .get("id")
+                    .or_else(|| payload.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    session_id = sid.to_string();
+                }
+            }
+            continue;
+        }
+
+        if row_type == "turn_context" {
+            let payload = val.get("payload").unwrap_or(&Value::Null);
+            let next_turn_id = payload
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(Arc::<str>::from);
+            if next_turn_id != current_turn_id || next_turn_id.is_none() {
+                turn_started_ms = row_ts_ms;
+            }
+            current_turn_id = next_turn_id;
+            let model = payload.get("model").and_then(Value::as_str).or_else(|| {
+                payload
+                    .get("collaboration_mode")
+                    .and_then(|c| c.get("settings"))
+                    .and_then(|s| s.get("model"))
+                    .and_then(Value::as_str)
+            });
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                current_model = Arc::from(m);
+            }
+            if let Some(ms) = row_ts_ms {
+                req_start_ms = Some(ms);
+                first_output_ms = None;
+                response_end_ms = None;
+            }
+            continue;
+        }
+
+        if row_type == "token_usage_record" {
+            if let Some(ms) = row_ts_ms {
+                response_end_ms = Some(ms);
+            }
+            continue;
+        }
+
+        if row_type == "event_msg" {
+            let Some(payload) = val.get("payload").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let Some(event_type) = payload.get("type").and_then(|v| v.as_str()) else {
+                continue;
+            };
+
+            if event_type == "task_started" {
+                let start_ms = row_ts_ms.or_else(|| {
+                    payload
+                        .get("started_at")
+                        .and_then(Value::as_i64)
+                        .map(|s| s * 1000)
+                });
+                if let Some(ms) = start_ms {
+                    req_start_ms = Some(ms);
+                    first_output_ms = None;
+                    response_end_ms = None;
+                }
+                continue;
+            }
+
+            if event_type == "item_completed" {
+                let item_type = payload
+                    .get("item")
+                    .and_then(|v| v.get("type"))
+                    .and_then(Value::as_str);
+                match item_type {
+                    Some("UserMessage") => {
+                        let msg_ms = payload
+                            .get("completed_at_ms")
+                            .and_then(Value::as_i64)
+                            .or(row_ts_ms);
+                        if let Some(ms) = msg_ms {
+                            req_start_ms = Some(ms);
+                            first_output_ms = None;
+                            response_end_ms = None;
+                        }
+                    }
+                    Some("Reasoning") | Some("AgentMessage") => {
+                        if let (Some(start_ms), Some(item_start_ms)) = (
+                            req_start_ms,
+                            payload.get("started_at_ms").and_then(Value::as_i64),
+                        ) {
+                            if item_start_ms >= start_ms {
+                                first_output_ms = Some(
+                                    first_output_ms
+                                        .map_or(item_start_ms, |prev| prev.min(item_start_ms)),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if event_type != "token_count" {
+                continue;
+            }
+            let Some(info) = payload.get("info").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let total_opt = info
+                .get("total_token_usage")
+                .and_then(CodexRawTokens::from_value);
+            let last_opt = info
+                .get("last_token_usage")
+                .and_then(CodexRawTokens::from_value);
+
+            // 每个快照都参与累计基准，之后才按轮次去重。
+            let delta = match (prev_total, total_opt, last_opt) {
+                (None, Some(total), Some(last)) => {
+                    prev_total = Some(total);
+                    last
+                }
+                (None, Some(total), None) => {
+                    prev_total = Some(total);
+                    total
+                }
+                (None, None, Some(last)) => {
+                    prev_total = Some(last);
+                    last
+                }
+                (Some(prev), Some(total), _) => {
+                    let d = total.diff_from(prev);
+                    prev_total = Some(total);
+                    if !d.has_any() {
+                        continue;
+                    }
+                    d
+                }
+                (Some(_), None, Some(last)) => last,
+                _ => continue,
+            };
+
+            if !delta.has_any() {
+                continue;
+            }
+
+            let Some(ts_ms) = row_ts_ms else {
+                continue;
+            };
+            let end_ms = response_end_ms.unwrap_or(ts_ms);
+
+            // 估算首字延迟（TTFT）：从本轮请求起点到首个 Reasoning/AgentMessage 开始时间
+            let ttft_sec = match (req_start_ms, first_output_ms) {
+                (Some(start_ms), Some(first_ms)) => {
+                    let diff_ms = first_ms - start_ms;
+                    if diff_ms > 0
+                        && diff_ms <= CODEX_MAX_VALID_LATENCY_MS
+                        && first_ms <= end_ms + 500
+                    {
+                        Some(diff_ms as f64 / 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            // 估算全程平均速度（TPS）：低输出量易受首字等待主导而失真，仅在输出 >= 200 tokens 时展示
+            let tps = req_start_ms.and_then(|start_ms| {
+                if delta.output_tokens < CODEX_MIN_TPS_OUTPUT_TOKENS {
+                    return None;
+                }
+                let total_ms = end_ms - start_ms;
+                if total_ms <= CODEX_MIN_VALID_LATENCY_MS || total_ms > CODEX_MAX_VALID_LATENCY_MS
+                {
+                    return None;
+                }
+                let speed = (delta.output_tokens as f64) / (total_ms as f64 / 1000.0);
+                if speed > 0.0 && speed <= CODEX_MAX_REASONABLE_TPS {
+                    Some(speed)
+                } else {
+                    None
+                }
+            });
+
+            events.push(CodexUsageEvent {
+                line_idx,
+                turn_id: current_turn_id.clone(),
+                turn_started_ms,
+                model: Arc::clone(&current_model),
+                timestamp_ms: ts_ms,
+                usage: delta.to_parsed_usage(),
+                tps,
+                ttft_sec,
+            });
+
+            // 本轮工具回调后紧接着进入下一轮采样请求，以当前 token_count 时间作为下轮起点
+            req_start_ms = Some(ts_ms);
+            first_output_ms = None;
+            response_end_ms = None;
+        }
+    }
+
+    CodexRollout { session_id, events }
+}
+
+fn usage_sources(filter: Option<&str>) -> (bool, bool, bool) {
+    match filter.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("ALL") => (true, true, true),
+        Some("agy") => (true, false, false),
+        Some("codex") => (false, true, true),
+        Some("codex_session") => (false, false, true),
+        Some("codex_bridge") => (false, true, false),
+        Some(_) => (false, false, false),
+    }
+}
+
+fn resolve_usage_range(range: &str, now: DateTime<Local>) -> (i64, String) {
+    match range {
         "today" => {
             let start = now
                 .date_naive()
@@ -1064,26 +1782,85 @@ pub fn build_usage_dashboard(
                 .unwrap_or(now.timestamp() - 86400);
             (start, "当天".to_string())
         }
+        "24h" => (now.timestamp() - 86400, "最近 24 小时".to_string()),
         "7d" => (now.timestamp() - 7 * 86400, "最近 7 天".to_string()),
         "30d" => (now.timestamp() - 30 * 86400, "最近 30 天".to_string()),
         _ => (0, "全部记录".to_string()),
-    };
+    }
+}
 
-    let Some(dir) = conversations_dir() else {
-        return Err("未找到本地 ~/.gemini/antigravity/conversations 目录".to_string());
-    };
+pub fn build_usage_dashboard(
+    range: &str,
+    model_filter: Option<&str>,
+    source_filter: Option<&str>,
+    prices: &HashMap<String, ModelPrice>,
+) -> Result<UsageDashboard, String> {
+    let now = Local::now();
+    let (since_ts, range_label) = resolve_usage_range(range, now);
+
+    let (include_agy, include_bridge, include_codex_sessions) = usage_sources(source_filter);
+    let agy_dir = include_agy.then(conversations_dir).flatten();
+    let bridge_file = (include_bridge || include_codex_sessions)
+        .then(bridge_usage_file)
+        .flatten();
+    let codex_dir = include_codex_sessions.then(codex_sessions_dir).flatten();
+    if include_agy
+        && include_bridge
+        && include_codex_sessions
+        && agy_dir.is_none()
+        && bridge_file.is_none()
+        && codex_dir.is_none()
+    {
+        return Err("未找到本地 AGY 会话目录或 Codex 日志目录".to_string());
+    }
 
     let mut all_records = Vec::new();
     let mut scanned_db_count = 0usize;
+    let mut scanned_codex_session_count = 0usize;
+    let mut scanned_bridge_usage_count = 0usize;
 
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("db") {
-                continue;
+    // 1. 扫描 AGY 本地会话库
+    if let Some(dir) = agy_dir {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("db") {
+                    continue;
+                }
+                scanned_db_count += 1;
+                let recs = scan_single_db(&p, since_ts, prices);
+                all_records.extend(recs);
             }
-            scanned_db_count += 1;
-            let recs = scan_single_db(&p, since_ts, prices);
+        }
+    }
+
+    // 仅查询原生会话时，读取 Bridge 轮次索引即可。
+    let mut bridge_turn_index = BridgeTurnIndex::default();
+    if let Some(path) = bridge_file {
+        let (bridge_recs, scanned_count) = scan_bridge_usage_file(
+            &path,
+            include_codex_sessions.then_some(&mut bridge_turn_index),
+            include_bridge.then_some((since_ts, prices)),
+        );
+        if include_bridge {
+            scanned_bridge_usage_count = scanned_count;
+        }
+        all_records.extend(bridge_recs);
+    }
+
+    if let Some(dir) = codex_dir {
+        let mut rollout_files = Vec::new();
+        collect_codex_rollout_files(&dir, since_ts, &mut rollout_files);
+        scanned_codex_session_count = rollout_files.len();
+        // 丢弃已删除或不在当前扫描范围内的缓存项。
+        if let Some(cache) = CODEX_ROLLOUT_CACHE.get() {
+            let paths: HashSet<_> = rollout_files.iter().collect();
+            if let Ok(mut entries) = cache.lock() {
+                entries.retain(|path, _| paths.contains(path));
+            }
+        }
+        for path in rollout_files {
+            let recs = scan_single_codex_rollout(&path, since_ts, prices, &bridge_turn_index);
             all_records.extend(recs);
         }
     }
@@ -1164,7 +1941,312 @@ pub fn build_usage_dashboard(
         records: all_records,
         last_updated: now.format("%Y-%m-%d %H:%M:%S").to_string(),
         scanned_db_count,
+        scanned_codex_session_count,
+        scanned_bridge_usage_count,
     })
+}
+
+/// 圣诞首页看板单日热力单元
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeHeatmapCell {
+    pub date: String,
+    pub tokens: u64,
+    pub calls: u64,
+    pub level: u8,
+}
+
+/// 圣诞首页看板主力模型分布项（纯本地统计，绝不探云端额度）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeModelShare {
+    pub model: String,
+    pub tokens: u64,
+    pub calls: u64,
+    pub share_pct: f64,
+}
+
+/// 圣诞首页单个时间窗口统计快照
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRangeStats {
+    pub total_tokens: u64,
+    pub total_calls: u64,
+    pub cache_hit_rate: f64,
+    pub conversation_count: usize,
+    pub primary_model: String,
+    pub books_equivalent: f64,
+    pub active_days: u32,
+    pub streak_days: u32,
+    pub peak_hour_label: String,
+    pub today_tokens: u64,
+    pub today_calls: u64,
+    pub heatmap: Vec<HomeHeatmapCell>,
+    pub top_models: Vec<HomeModelShare>,
+}
+
+/// 圣诞首页全量只读本地统计摘要（today / 7d / 30d / all）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChristmasHomeSummary {
+    pub updated_at: String,
+    pub rtoday: HomeRangeStats,
+    pub r7d: HomeRangeStats,
+    pub r30d: HomeRangeStats,
+    pub rall: HomeRangeStats,
+}
+
+fn summarize_home_range(
+    records: &[UsageCallRecord],
+    since_ts: i64,
+    now: DateTime<Local>,
+    heatmap_days: usize,
+) -> HomeRangeStats {
+    let today = now.date_naive();
+    let mut total_input = 0u64;
+    let mut total_output = 0u64;
+    let mut total_cache_read = 0u64;
+    let mut total_cache_write = 0u64;
+    let mut total_calls = 0u64;
+    let mut convs: HashSet<&str> = HashSet::new();
+    let mut model_map: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut day_map: HashMap<NaiveDate, (u64, u64)> = HashMap::new();
+    let mut hour_buckets = [0u64; 24];
+
+    for r in records {
+        if since_ts > 0 && r.timestamp < since_ts {
+            continue;
+        }
+        let toks = r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens;
+        total_input += r.input_tokens;
+        total_output += r.output_tokens;
+        total_cache_read += r.cache_read_tokens;
+        total_cache_write += r.cache_write_tokens;
+        total_calls += 1;
+        if !r.conversation_id.is_empty() {
+            convs.insert(r.conversation_id.as_str());
+        }
+        let m_entry = model_map.entry(r.model.as_str()).or_insert((0, 0));
+        m_entry.0 += toks;
+        m_entry.1 += 1;
+
+        if !r.time_uncertain && r.timestamp > 0 {
+            if let Some(dt) = Local.timestamp_opt(r.timestamp, 0).single() {
+                let d_entry = day_map.entry(dt.date_naive()).or_insert((0, 0));
+                d_entry.0 += toks;
+                d_entry.1 += 1;
+                let h = dt.hour() as usize;
+                if h < 24 {
+                    hour_buckets[h] += toks.max(1);
+                }
+            }
+        }
+    }
+
+    let total_tokens = total_input + total_output + total_cache_read + total_cache_write;
+    let denom = (total_input + total_cache_read + total_cache_write) as f64;
+    let cache_hit_rate = if denom > 0.0 {
+        ((total_cache_read as f64 / denom) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let mut top_models: Vec<HomeModelShare> = model_map
+        .into_iter()
+        .map(|(model, (tokens, calls))| {
+            let share_pct = if total_tokens > 0 {
+                ((tokens as f64 / total_tokens as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            HomeModelShare {
+                model: model.to_string(),
+                tokens,
+                calls,
+                share_pct,
+            }
+        })
+        .collect();
+    top_models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| b.calls.cmp(&a.calls)));
+    let primary_model = top_models
+        .first()
+        .map(|m| m.model.clone())
+        .unwrap_or_default();
+    top_models.truncate(4);
+
+    // 连续活跃天数（从今天起算，若今日尚无则兼容从昨天接续）
+    let mut streak_days = 0u32;
+    let mut cursor = if day_map.contains_key(&today) {
+        today
+    } else {
+        today - ChronoDuration::days(1)
+    };
+    while day_map.contains_key(&cursor) {
+        streak_days += 1;
+        cursor -= ChronoDuration::days(1);
+    }
+
+    // 峰值两小时窗口
+    let mut best_pair_start = 0usize;
+    let mut best_pair_val = 0u64;
+    for h in 0..24 {
+        let pair_val = hour_buckets[h] + hour_buckets[(h + 1) % 24];
+        if pair_val > best_pair_val {
+            best_pair_val = pair_val;
+            best_pair_start = h;
+        }
+    }
+    let peak_hour_label = if best_pair_val > 0 {
+        format!(
+            "{:02}:00-{:02}:00",
+            best_pair_start,
+            (best_pair_start + 2) % 24
+        )
+    } else {
+        "--:--".to_string()
+    };
+
+    let (today_tokens, today_calls) = day_map.get(&today).copied().unwrap_or((0, 0));
+
+    // 生成近 heatmap_days 天热力矩阵（按最大单日 token 动态分级 0..4）
+    let mut max_day_tokens = 0u64;
+    let start_date = today - ChronoDuration::days((heatmap_days.saturating_sub(1)) as i64);
+    for i in 0..heatmap_days {
+        let d = start_date + ChronoDuration::days(i as i64);
+        if let Some((toks, _)) = day_map.get(&d) {
+            if *toks > max_day_tokens {
+                max_day_tokens = *toks;
+            }
+        }
+    }
+    let mut heatmap = Vec::with_capacity(heatmap_days);
+    for i in 0..heatmap_days {
+        let d = start_date + ChronoDuration::days(i as i64);
+        let (tokens, calls) = day_map.get(&d).copied().unwrap_or((0, 0));
+        let level = if tokens == 0 || max_day_tokens == 0 {
+            0
+        } else {
+            let ratio = (tokens as f64) / (max_day_tokens as f64);
+            if ratio >= 0.75 {
+                4
+            } else if ratio >= 0.45 {
+                3
+            } else if ratio >= 0.18 {
+                2
+            } else {
+                1
+            }
+        };
+        heatmap.push(HomeHeatmapCell {
+            date: d.format("%Y-%m-%d").to_string(),
+            tokens,
+            calls,
+            level,
+        });
+    }
+
+    let books_equivalent = ((total_tokens as f64 / 100_000.0) * 10.0).round() / 10.0;
+
+    HomeRangeStats {
+        total_tokens,
+        total_calls,
+        cache_hit_rate,
+        conversation_count: convs.len(),
+        primary_model,
+        books_equivalent,
+        active_days: day_map.len() as u32,
+        streak_days,
+        peak_hour_label,
+        today_tokens,
+        today_calls,
+        heatmap,
+        top_models,
+    }
+}
+
+fn summarize_christmas_home_records(
+    records: &[UsageCallRecord],
+    now: DateTime<Local>,
+) -> ChristmasHomeSummary {
+    let since_today = resolve_usage_range("today", now).0;
+    let since_7d = now.timestamp() - 7 * 86400;
+    let since_30d = now.timestamp() - 30 * 86400;
+    ChristmasHomeSummary {
+        updated_at: now.format("%H:%M").to_string(),
+        rtoday: summarize_home_range(records, since_today, now, 98),
+        r7d: summarize_home_range(records, since_7d, now, 98),
+        r30d: summarize_home_range(records, since_30d, now, 98),
+        rall: summarize_home_range(records, 0, now, 98),
+    }
+}
+
+#[derive(Default)]
+struct ChristmasSummaryCache {
+    completed: Option<(Instant, ChristmasHomeSummary)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ChristmasSummaryCache {
+    fn read(
+        cache: &'static Mutex<Self>,
+        refresh: impl FnOnce() -> ChristmasHomeSummary + Send + 'static,
+    ) -> Option<ChristmasHomeSummary> {
+        let mut state = cache.lock().ok()?;
+        let fresh = state.completed.as_ref().is_some_and(|(time, _)| {
+            time.elapsed() < Duration::from_secs(25)
+        });
+        if !fresh && state.worker.as_ref().is_none_or(|worker| worker.is_finished()) {
+            state.worker = std::thread::Builder::new().spawn(move || {
+                let summary = refresh();
+                if let Ok(mut state) = cache.lock() {
+                    state.completed = Some((Instant::now(), summary));
+                }
+            }).ok();
+        }
+        state.completed.as_ref().map(|(_, summary)| summary.clone())
+    }
+}
+
+/// 立即返回上一次完成的摘要，缓存过期时由单个后台线程刷新。
+pub fn read_christmas_home_summary() -> Option<ChristmasHomeSummary> {
+    static CACHE: OnceLock<Mutex<ChristmasSummaryCache>> = OnceLock::new();
+    ChristmasSummaryCache::read(CACHE.get_or_init(Mutex::default), rebuild_christmas_home_summary)
+}
+
+fn rebuild_christmas_home_summary() -> ChristmasHomeSummary {
+    let now = Local::now();
+    let empty_prices = HashMap::new();
+    let mut all_records = Vec::new();
+    if let Some(dir) = conversations_dir() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("db") {
+                    all_records.extend(scan_single_db(&p, 0, &empty_prices));
+                }
+            }
+        }
+    }
+    let mut bridge_turn_index = BridgeTurnIndex::default();
+    if let Some(path) = bridge_usage_file() {
+        let (bridge_recs, _) =
+            scan_bridge_usage_file(&path, Some(&mut bridge_turn_index), Some((0, &empty_prices)));
+        all_records.extend(bridge_recs);
+    }
+    if let Some(dir) = codex_sessions_dir() {
+        let mut rollout_files = Vec::new();
+        collect_codex_rollout_files(&dir, 0, &mut rollout_files);
+        for path in rollout_files {
+            all_records.extend(scan_single_codex_rollout(
+                &path,
+                0,
+                &empty_prices,
+                &bridge_turn_index,
+            ));
+        }
+    }
+
+    summarize_christmas_home_records(&all_records, now)
 }
 
 /// 从指定会话 SQLite 数据库中只读提取当前轮次进度（绝不依赖文件 mtime，也绝不读取其他会话）
@@ -1271,6 +2353,38 @@ mod tests {
         )
         .expect("create steps table");
         conn
+    }
+
+    #[test]
+    fn christmas_cache_returns_stale_summary_while_one_worker_refreshes() {
+        use std::sync::mpsc;
+        let cache = Box::leak(Box::new(Mutex::new(ChristmasSummaryCache::default())));
+        let mut cached = summarize_christmas_home_records(&[], Local::now());
+        cached.updated_at = "旧摘要".into();
+        cache.lock().unwrap().completed = Some((Instant::now() - Duration::from_secs(30), cached));
+
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let stale = ChristmasSummaryCache::read(cache, move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut summary = summarize_christmas_home_records(&[], Local::now());
+            summary.updated_at = "新摘要".into();
+            summary
+        }).unwrap();
+        assert_eq!(stale.updated_at, "旧摘要");
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            ChristmasSummaryCache::read(cache, || panic!("重复刷新")).unwrap().updated_at,
+            "旧摘要"
+        );
+        release.send(()).unwrap();
+        let worker = cache.lock().unwrap().worker.take().unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            ChristmasSummaryCache::read(cache, || panic!("刷新了未过期缓存")).unwrap().updated_at,
+            "新摘要"
+        );
     }
 
     #[test]
@@ -1460,6 +2574,30 @@ mod tests {
     }
 
     #[test]
+    fn live_metrics_read_only_the_requested_conversation() {
+        let dir = std::env::temp_dir().join(format!("agyt_live_metrics_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for (cid, cached) in [("conversation-a", 300), ("conversation-b", 0)] {
+            let conn = Connection::open(dir.join(format!("{cid}.db"))).unwrap();
+            conn.execute("CREATE TABLE gen_metadata (idx integer, data blob)", [])
+                .unwrap();
+            let data = build_gen_metadata_blob("", &[], "Gemini", 100, 60, cached, (1, 0), (2, 0));
+            conn.execute("INSERT INTO gen_metadata VALUES (1, ?1)", [data])
+                .unwrap();
+        }
+
+        let first = read_live_metrics_from_dir(&dir, "conversation-a").unwrap();
+        assert_eq!(first.conversation_id, "conversation-a");
+        assert_eq!(first.cache_hit_pct, Some(75.0));
+        let second = read_live_metrics_from_dir(&dir, "conversation-b").unwrap();
+        assert_eq!(second.conversation_id, "conversation-b");
+        assert_eq!(second.cache_hit_pct, Some(0.0));
+        assert!(read_live_metrics_from_dir(&dir, "conversation-new").is_none());
+        assert!(read_live_metrics_from_dir(&dir, "").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn neon_pricing_and_end_to_end_avg_speed_match_acceptance_values() {
         let prices = crate::storage::default_model_prices();
         let high_price = resolve_price("Gemini 4 Neon (High)", &prices);
@@ -1577,5 +2715,342 @@ mod tests {
         assert_eq!(r422.time_text, "时间无法确认");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_rollout_and_bridge_usage_deduplicate_and_normalize_uncached_input() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "agyt_codex_usage_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bridge_usage = tmp_dir.join("usage.jsonl");
+        fs::write(
+            &bridge_usage,
+            concat!(
+                "{\"timestamp\":\"2026-11-30T03:40:00Z\",\"jobId\":\"exec_1\",\"kind\":\"execution\",\"mode\":\"codex-executes\",\"cwd\":\"D:\\\\repo\",\"threadId\":\"tid-bridge-1\",\"turnId\":\"turn-1\",\"model\":\"gpt-6.2-sol\",\"inputTokens\":1200,\"outputTokens\":300,\"cacheReadTokens\":8800,\"cacheWriteTokens\":0,\"reasoningOutputTokens\":50,\"totalTokens\":10300}\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. Bridge 用量日志解析
+        let prices = crate::storage::default_model_prices();
+        let mut bridge_turns = BridgeTurnIndex::default();
+        let (bridge_recs, scanned) =
+            scan_bridge_usage_file(&bridge_usage, Some(&mut bridge_turns), Some((0, &prices)));
+        assert_eq!(scanned, 1);
+        assert_eq!(bridge_recs.len(), 1);
+        assert!(bridge_turns.covers_turn("tid-bridge-1", Some("turn-1")));
+        assert!(!bridge_turns.covers_turn("tid-bridge-1", Some("turn-2")));
+        assert!(!bridge_turns.covers_turn("tid-native-1", Some("turn-1")));
+        assert_eq!(bridge_recs[0].source, "codex_bridge");
+        assert_eq!(bridge_recs[0].input_tokens, 1200);
+        assert_eq!(bridge_recs[0].cache_read_tokens, 8800);
+
+        // 2. 同线程中只去掉 turn-1，turn-2 仍按累计快照差值统计。
+        let reused_rollout = tmp_dir.join("rollout-2026-11-30T03-40-00-tid-bridge-1.jsonl");
+        fs::write(
+            &reused_rollout,
+            concat!(
+                "{\"timestamp\":\"2026-11-30T03:40:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"tid-bridge-1\"}}\n",
+                "{\"timestamp\":\"2026-11-30T03:40:01Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"gpt-6.2-sol\"}}\n",
+                "{\"timestamp\":\"2026-11-30T03:40:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":8800,\"output_tokens\":300}}}}\n",
+                "{\"timestamp\":\"2026-11-30T03:41:01Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-2\",\"model\":\"gpt-6.2-astra\"}}\n",
+                "{\"timestamp\":\"2026-11-30T03:41:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":15000,\"cached_input_tokens\":11800,\"output_tokens\":500}}}}\n",
+                "{\"timestamp\":\"2026-11-30T03:41:06Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":15500,\"cached_input_tokens\":11800,\"output_tokens\":550}}}}\n",
+            ),
+        )
+        .unwrap();
+        let reused_recs = scan_single_codex_rollout(&reused_rollout, 0, &prices, &bridge_turns);
+        assert_eq!(reused_recs.len(), 2);
+        assert_eq!(reused_recs[0].source, "codex_session");
+        assert_eq!(reused_recs[0].model, "gpt-6.2-astra");
+        assert_eq!(reused_recs[0].input_tokens, 2000);
+        assert_eq!(reused_recs[0].cache_read_tokens, 3000);
+        assert_eq!(reused_recs[0].output_tokens, 200);
+        assert_eq!(reused_recs[1].input_tokens, 500);
+        assert_eq!(reused_recs[1].cache_read_tokens, 0);
+        assert_eq!(reused_recs[1].output_tokens, 50);
+
+        // 同一旧线程后来出现新的原生轮次。历史调用仍去重，后续轮次完整保留。
+        fs::write(
+            &bridge_usage,
+            "{\"timestamp\":\"2026-11-30T03:40:06Z\",\"threadId\":\"tid-bridge-1\",\"model\":\"gpt-6.2-sol\",\"inputTokens\":1200,\"cacheReadTokens\":8800,\"outputTokens\":300}\n",
+        ).unwrap();
+        let mut legacy_index = BridgeTurnIndex::default();
+        scan_bridge_usage_file(&bridge_usage, Some(&mut legacy_index), None);
+        let legacy_recs = scan_single_codex_rollout(&reused_rollout, 0, &prices, &legacy_index);
+        assert_eq!(legacy_recs.iter().map(|r| r.input_tokens).collect::<Vec<_>>(), [2000, 500]);
+
+        // 账本裁剪 turn-1 并补录 turn-2 后，复用原生解析结果时也以新账本去重。
+        fs::write(
+            &bridge_usage,
+            "{\"timestamp\":\"2026-11-30T03:41:07Z\",\"threadId\":\"tid-bridge-1\",\"turnId\":\"turn-2\",\"inputTokens\":2500}\n",
+        )
+        .unwrap();
+        let mut trimmed_bridge_turns = BridgeTurnIndex::default();
+        let (index_only_recs, scanned) =
+            scan_bridge_usage_file(&bridge_usage, Some(&mut trimmed_bridge_turns), None);
+        assert_eq!(scanned, 1);
+        assert!(index_only_recs.is_empty());
+        let history_recs =
+            scan_single_codex_rollout(&reused_rollout, 0, &prices, &trimmed_bridge_turns);
+        assert_eq!(history_recs.len(), 1);
+        assert_eq!(history_recs[0].source, "codex_session");
+        assert_eq!(history_recs[0].model, "gpt-6.2-sol");
+        assert_eq!(history_recs[0].input_tokens, 1200);
+        assert_eq!(history_recs[0].cache_read_tokens, 8800);
+        assert_eq!(history_recs[0].output_tokens, 300);
+
+        // 3. 原生 Codex 会话 rollout：扣减 cached_input_tokens + 跳过重复 total 快照
+        let native_rollout = tmp_dir.join("rollout-2026-11-30T03-30-48-tid-native-1.jsonl");
+        fs::write(
+            &native_rollout,
+            concat!(
+                "{\"timestamp\":\"2026-11-30T03:30:48Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"tid-native-1\"}}\n",
+                "{\"timestamp\":\"2026-11-30T03:30:49Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-astra\"}}\n",
+                "{\"timestamp\":\"2026-11-30T03:30:59Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":31104,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":233,\"total_tokens\":31337},\"last_token_usage\":{\"input_tokens\":31104,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":233,\"total_tokens\":31337}}}}\n",
+                // 重复的 total_token_usage 快照，应跳过
+                "{\"timestamp\":\"2026-11-30T03:31:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":31104,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":233,\"total_tokens\":31337},\"last_token_usage\":{\"input_tokens\":31104,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":233,\"total_tokens\":31337}}}}\n",
+                // 第 2 轮：delta input=32499, cached=31104 -> 纯新增输入=1395
+                "{\"timestamp\":\"2026-11-30T03:31:14Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":63603,\"cached_input_tokens\":31104,\"cache_write_input_tokens\":0,\"output_tokens\":537,\"total_tokens\":64140},\"last_token_usage\":{\"input_tokens\":32499,\"cached_input_tokens\":31104,\"cache_write_input_tokens\":0,\"output_tokens\":304,\"total_tokens\":32803}}}}\n"
+            ),
+        )
+        .unwrap();
+        let native_recs = scan_single_codex_rollout(&native_rollout, 0, &prices, &bridge_turns);
+        assert_eq!(native_recs.len(), 2);
+        assert_eq!(native_recs[0].source, "codex_session");
+        assert_eq!(native_recs[0].model, "gpt-6.2-astra");
+        assert_eq!(native_recs[0].input_tokens, 31104);
+        assert_eq!(native_recs[0].cache_read_tokens, 0);
+        assert_eq!(native_recs[0].output_tokens, 233);
+
+        assert_eq!(native_recs[1].input_tokens, 1395);
+        assert_eq!(native_recs[1].cache_read_tokens, 31104);
+        assert_eq!(native_recs[1].output_tokens, 304);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn usage_source_filter_selects_only_requested_sources() {
+        assert_eq!(usage_sources(None), (true, true, true));
+        assert_eq!(usage_sources(Some(" ALL ")), (true, true, true));
+        assert_eq!(usage_sources(Some("agy")), (true, false, false));
+        assert_eq!(usage_sources(Some("codex")), (false, true, true));
+        assert_eq!(usage_sources(Some("codex_session")), (false, false, true));
+        assert_eq!(usage_sources(Some("codex_bridge")), (false, true, false));
+    }
+
+    #[test]
+    fn legacy_usage_window_does_not_cover_a_new_turn_with_even_identical_tokens() {
+        let mut index = BridgeTurnIndex::default();
+        let row = serde_json::json!({
+            "timestamp": "2026-11-30T03:40:06Z", "inputTokens": 12, "outputTokens": 3,
+        });
+        index.insert("thread", None, row.as_object().unwrap());
+        let timestamp_ms = parse_summary_utc_ts_ms("2026-11-30T03:40:06Z").unwrap();
+        let mut event = CodexUsageEvent {
+            line_idx: 1,
+            turn_id: Some(Arc::from("new-turn")),
+            turn_started_ms: Some(timestamp_ms + 1000),
+            timestamp_ms: timestamp_ms + 2000,
+            model: Arc::from("codex"),
+            usage: bridge_call_usage(row.as_object().unwrap()),
+            tps: None,
+            ttft_sec: None,
+        };
+        let mut matched = HashSet::new();
+        assert!(!index.covers("thread", &event, &mut matched));
+        event.turn_id = Some(Arc::from("old-turn"));
+        event.turn_started_ms = Some(timestamp_ms - 5_000);
+        assert!(index.covers("thread", &event, &mut matched));
+        assert!(!index.covers("thread", &event, &mut matched));
+    }
+
+    #[test]
+    fn codex_rollout_cache_reuses_unchanged_file_and_reloads_changed_file() {
+        let path =
+            std::env::temp_dir().join(format!("agyt_rollout_{}.jsonl", uuid::Uuid::new_v4()));
+        fs::write(
+            &path,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"first\"}}\n",
+        )
+        .unwrap();
+        let first = load_codex_rollout(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &load_codex_rollout(&path).unwrap()));
+
+        fs::write(
+            &path,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"second\"}}\n",
+        )
+        .unwrap();
+        let second = load_codex_rollout(&path).unwrap();
+        assert_eq!(second.session_id, "second");
+        assert!(!Arc::ptr_eq(&first, &second));
+        fs::remove_file(&path).unwrap();
+        assert!(load_codex_rollout(&path).is_none());
+    }
+
+    #[test]
+    fn latest_usage_mtime_only_considers_conversation_databases() {
+        let dir = std::env::temp_dir().join(format!("agyt_usage_mtime_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let epoch = SystemTime::UNIX_EPOCH;
+        let newest_db = epoch + std::time::Duration::from_secs(200);
+        for (name, modified) in [
+            ("old.db", epoch + std::time::Duration::from_secs(100)),
+            ("new.db", newest_db),
+            ("usage.jsonl", epoch + std::time::Duration::from_secs(300)),
+            ("new.db-wal", epoch + std::time::Duration::from_secs(400)),
+        ] {
+            File::create(dir.join(name))
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        assert_eq!(latest_conversation_db_mtime(&dir), Some(newest_db));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn codex_rollout_estimates_ttft_tps_and_gpt62_sol_cost() {
+        let rollout_text = concat!(
+            "{\"timestamp\":\"2026-12-03T01:21:19.826Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"tid-timing\"}}\n",
+            "{\"timestamp\":\"2026-12-03T01:21:19.826Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"t1\",\"model\":\"gpt-6.2-sol\"}}\n",
+            // 第 1 笔：Reasoning start=01:21:51.402Z (1796260911402), token_usage_record=01:21:56.949Z, token_count=01:21:57.825Z, out=236
+            "{\"timestamp\":\"2026-12-03T01:21:55.913Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"Reasoning\"},\"started_at_ms\":1796260911402,\"completed_at_ms\":1796260915913}}\n",
+            "{\"timestamp\":\"2026-12-03T01:21:56.949Z\",\"type\":\"token_usage_record\",\"payload\":{}}\n",
+            "{\"timestamp\":\"2026-12-03T01:21:57.825Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":276402,\"cached_input_tokens\":276224,\"output_tokens\":236}}}}\n",
+            // 第 2 笔：输出 173 (<200) -> 有首字，无速度；且验证 gpt-6.2-sol 成本 $0.029754
+            "{\"timestamp\":\"2026-12-03T01:22:34.717Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"Reasoning\"},\"started_at_ms\":1796260949490,\"completed_at_ms\":1796260954717}}\n",
+            "{\"timestamp\":\"2026-12-03T01:22:35.590Z\",\"type\":\"token_usage_record\",\"payload\":{}}\n",
+            "{\"timestamp\":\"2026-12-03T01:22:35.594Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":553070,\"cached_input_tokens\":552704,\"output_tokens\":409}}}}\n",
+            // 第 3 笔：无 Reasoning，高输出 851 -> 无首字，有速度
+            "{\"timestamp\":\"2026-12-03T01:23:17.874Z\",\"type\":\"token_usage_record\",\"payload\":{}}\n",
+            "{\"timestamp\":\"2026-12-03T01:23:18.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":830194,\"cached_input_tokens\":829440,\"output_tokens\":1260}}}}\n",
+            // 第 4 笔：跨 30 分钟后用户发新消息 -> 起点应重置到 UserMessage.completed_at_ms (01:53:00.000Z = 1796262780000)
+            "{\"timestamp\":\"2026-12-03T01:53:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\"},\"started_at_ms\":1796262780000,\"completed_at_ms\":1796262780000}}\n",
+            "{\"timestamp\":\"2026-12-03T01:53:12.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"AgentMessage\"},\"started_at_ms\":1796262784500,\"completed_at_ms\":1796262792000}}\n",
+            "{\"timestamp\":\"2026-12-03T01:53:12.100Z\",\"type\":\"token_usage_record\",\"payload\":{}}\n",
+            "{\"timestamp\":\"2026-12-03T01:53:12.200Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":831194,\"cached_input_tokens\":830000,\"output_tokens\":1560}}}}\n",
+        );
+
+        let rollout = parse_codex_rollout(std::io::Cursor::new(rollout_text), "timing");
+        assert_eq!(rollout.events.len(), 4);
+
+        // 第 1 笔：ttft = 31.576s, latency = 37.123s, tps = 236 / 37.123 ≈ 6.357
+        let e0 = &rollout.events[0];
+        assert!((e0.ttft_sec.unwrap() - 31.576).abs() < 1e-3);
+        assert!((e0.tps.unwrap() - (236.0 / 37.123)).abs() < 1e-2);
+
+        // 第 2 笔：ttft = 31.665s, tps = None (173 < 200), cost = $0.029754
+        let e1 = &rollout.events[1];
+        assert!((e1.ttft_sec.unwrap() - 31.665).abs() < 1e-3);
+        assert!(e1.tps.is_none());
+        let prices = crate::storage::default_model_prices();
+        let cost = calc_cost_usd(&e1.usage, resolve_price(&e1.model, &prices));
+        assert!((cost - 0.029754).abs() < 1e-6);
+
+        // 第 3 笔：无 Reasoning -> ttft = None, latency = 42.280s, tps = 851 / 42.280 ≈ 20.128
+        let e2 = &rollout.events[2];
+        assert!(e2.ttft_sec.is_none());
+        assert!((e2.tps.unwrap() - (851.0 / 42.280)).abs() < 1e-2);
+
+        // 第 4 笔：跨 30 分钟后起点被 UserMessage 重置 -> ttft = 4.5s, latency = 12.1s, tps = 300 / 12.1 ≈ 24.79
+        let e3 = &rollout.events[3];
+        assert!((e3.ttft_sec.unwrap() - 4.5).abs() < 1e-3);
+        assert!((e3.tps.unwrap() - (300.0 / 12.1)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn resolve_usage_range_supports_24h_and_existing_presets() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 4, 12, 30, 45)
+            .single()
+            .expect("valid local datetime");
+        let today_start = Local
+            .with_ymd_and_hms(2026, 12, 4, 0, 0, 0)
+            .single()
+            .expect("valid local midnight")
+            .timestamp();
+
+        assert_eq!(resolve_usage_range("today", now), (today_start, "当天".to_string()));
+        assert_eq!(
+            resolve_usage_range("24h", now),
+            (now.timestamp() - 86400, "最近 24 小时".to_string())
+        );
+        assert_eq!(
+            resolve_usage_range("7d", now),
+            (now.timestamp() - 7 * 86400, "最近 7 天".to_string())
+        );
+        assert_eq!(
+            resolve_usage_range("30d", now),
+            (now.timestamp() - 30 * 86400, "最近 30 天".to_string())
+        );
+        assert_eq!(resolve_usage_range("all", now), (0, "全部记录".to_string()));
+    }
+
+    #[test]
+    fn parse_summary_utc_ts_handles_invalid_multibyte_input() {
+        assert_eq!(parse_summary_utc_ts("1234567890 123456中"), None);
+        assert_eq!(parse_summary_utc_ts("  时间戳格式无效  "), None);
+        assert_eq!(
+            parse_summary_utc_ts("2026-11-27 09:03:03.7265181+00:00"),
+            parse_summary_utc_ts("2026-11-27T09:03:03Z")
+        );
+    }
+
+    #[test]
+    fn summarize_christmas_home_records_aggregates_heatmap_streak_and_models() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 4, 21, 15, 0)
+            .single()
+            .expect("valid local datetime");
+        let ts_today = now.timestamp() - 600;
+        let ts_yesterday = now.timestamp() - 86400;
+        let ts_old = now.timestamp() - 20 * 86400;
+
+        let mk = |id: &str, conv: &str, ts: i64, model: &str, inp: u64, out: u64, cr: u64| {
+            UsageCallRecord {
+                id: id.to_string(),
+                conversation_id: conv.to_string(),
+                source: "agy".to_string(),
+                workspace: "ws".to_string(),
+                timestamp: ts,
+                time_text: String::new(),
+                time_uncertain: false,
+                model: model.to_string(),
+                input_tokens: inp,
+                output_tokens: out,
+                cache_read_tokens: cr,
+                cache_write_tokens: 0,
+                cost_usd: 0.0,
+                tps: None,
+                ttft_sec: None,
+            }
+        };
+
+        let recs = vec![
+            mk("1", "c1", ts_today, "Gemini 4 Neon", 20_000, 10_000, 120_000),
+            mk("2", "c1", ts_yesterday, "Gemini 4 Neon", 10_000, 5_000, 35_000),
+            mk("3", "c2", ts_old, "Claude Sonnet", 40_000, 10_000, 50_000),
+        ];
+
+        let summary = summarize_christmas_home_records(&recs, now);
+        assert_eq!(summary.rtoday.total_calls, 1);
+        assert_eq!(summary.rtoday.total_tokens, 150_000);
+        assert_eq!(summary.r7d.total_calls, 2);
+        assert_eq!(summary.r7d.total_tokens, 200_000);
+        assert_eq!(summary.r7d.books_equivalent, 2.0);
+        assert_eq!(summary.r7d.streak_days, 2);
+        assert_eq!(summary.r7d.today_calls, 1);
+        assert_eq!(summary.r7d.today_tokens, 150_000);
+        assert_eq!(summary.r7d.primary_model, "Gemini 4 Neon");
+        assert_eq!(summary.r7d.heatmap.len(), 98);
+        assert_eq!(summary.rall.total_calls, 3);
+        assert_eq!(summary.rall.top_models.len(), 2);
     }
 }

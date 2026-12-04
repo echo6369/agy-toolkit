@@ -41,12 +41,19 @@ pub struct ModelPrice {
     pub cache_write_per_million: f64,
 }
 
-/// 单次模型请求记录（从本地 conversations/*.db 只读解析）
+fn default_usage_source() -> String {
+    "agy".to_string()
+}
+
+/// 单次模型请求记录（从本地 AGY conversations/*.db、Codex sessions/*.jsonl 与 Bridge usage.jsonl 只读解析）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageCallRecord {
     pub id: String,
     pub conversation_id: String,
+    /// 数据来源分类："agy" | "codex_session" | "codex_bridge"
+    #[serde(default = "default_usage_source")]
+    pub source: String,
     pub workspace: String,
     pub timestamp: i64,
     pub time_text: String,
@@ -91,6 +98,10 @@ pub struct UsageDashboard {
     pub records: Vec<UsageCallRecord>,
     pub last_updated: String,
     pub scanned_db_count: usize,
+    #[serde(default)]
+    pub scanned_codex_session_count: usize,
+    #[serde(default)]
+    pub scanned_bridge_usage_count: usize,
 }
 
 /// 用户自定义的右键「打开方式」外部程序
@@ -146,6 +157,8 @@ pub struct EnhancementConfig {
     pub show_metrics_bar: bool,
     #[serde(default)]
     pub watchdog_enabled: bool,
+    #[serde(default)]
+    pub watchdog_new_chat: bool,
     pub watchdog_idle_sec: u32,
     pub watchdog_countdown_sec: u32,
     pub watchdog_max_retries_per_task: u32,
@@ -171,6 +184,33 @@ pub struct EnhancementConfig {
     /// 启动时附加 --disable-quic，防止 UDP/QUIC 绕过本地 HTTP 代理
     #[serde(default = "default_true")]
     pub proxy_disable_quic: bool,
+    /// 圣诞光学主题特效总开关（默认关闭，按需开启，关闭即无损还原）
+    #[serde(default)]
+    pub christmas_theme_enabled: bool,
+    /// 圣诞主题配色预设："aurora"（极夜极光松林）| "fireside"（暖炉红金）| "frost"（轻装冰雪）
+    #[serde(
+        default = "default_christmas_theme_preset",
+        deserialize_with = "deserialize_christmas_theme_preset"
+    )]
+    pub christmas_theme_preset: String,
+    /// 飘雪强度："off" | "light" | "normal" | "heavy"
+    #[serde(
+        default = "default_christmas_snow_intensity",
+        deserialize_with = "deserialize_christmas_snow_intensity"
+    )]
+    pub christmas_snow_intensity: String,
+    /// 光学棱镜玻璃表面与阻尼弹簧动效编排
+    #[serde(default = "default_true")]
+    pub christmas_optical_prism: bool,
+    /// 顶部暖光圣诞彩灯串 + 输入框积雪与四角冰霜结晶
+    #[serde(default = "default_true")]
+    pub christmas_fairy_lights: bool,
+    /// 512K 圣诞上下文雪景水瓶（基于本地只读 LiveMetrics 实时水位与浅水波浪）
+    #[serde(default = "default_true")]
+    pub christmas_context_vial: bool,
+    /// Antigravity 空白首页圣诞光学用量看板（100% 本地只读热力图与模型分布）
+    #[serde(default = "default_true")]
+    pub christmas_home_dashboard: bool,
 }
 
 fn default_true() -> bool {
@@ -210,6 +250,42 @@ fn deserialize_codex_review_entry<'de, D: serde::Deserializer<'de>>(
     Ok(normalize_codex_review_entry(value.unwrap_or_default()))
 }
 
+fn default_christmas_theme_preset() -> String {
+    "aurora".to_string()
+}
+
+fn normalize_christmas_theme_preset(value: String) -> String {
+    match value.as_str() {
+        "aurora" | "fireside" | "frost" => value,
+        _ => default_christmas_theme_preset(),
+    }
+}
+
+fn deserialize_christmas_theme_preset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_christmas_theme_preset(value.unwrap_or_default()))
+}
+
+fn default_christmas_snow_intensity() -> String {
+    "normal".to_string()
+}
+
+fn normalize_christmas_snow_intensity(value: String) -> String {
+    match value.as_str() {
+        "off" | "light" | "normal" | "heavy" => value,
+        _ => default_christmas_snow_intensity(),
+    }
+}
+
+fn deserialize_christmas_snow_intensity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_christmas_snow_intensity(value.unwrap_or_default()))
+}
+
 impl Default for EnhancementConfig {
     fn default() -> Self {
         Self {
@@ -218,6 +294,7 @@ impl Default for EnhancementConfig {
             translate_thought_zh: false,
             show_metrics_bar: true,
             watchdog_enabled: false,
+            watchdog_new_chat: false,
             watchdog_idle_sec: 120,
             watchdog_countdown_sec: 5,
             watchdog_max_retries_per_task: 2,
@@ -230,6 +307,13 @@ impl Default for EnhancementConfig {
             proxy_mode: default_proxy_mode(),
             proxy_url: String::new(),
             proxy_disable_quic: true,
+            christmas_theme_enabled: false,
+            christmas_theme_preset: default_christmas_theme_preset(),
+            christmas_snow_intensity: default_christmas_snow_intensity(),
+            christmas_optical_prism: true,
+            christmas_fairy_lights: true,
+            christmas_context_vial: true,
+            christmas_home_dashboard: true,
         }
     }
 }
@@ -250,6 +334,13 @@ mod enhancement_tests {
         assert!(!cfg.file_context_menu);
         assert!(!cfg.quick_phrases_enabled);
         assert!(!cfg.proxy_enabled);
+        assert!(!cfg.christmas_theme_enabled);
+        assert_eq!(cfg.christmas_theme_preset, "aurora");
+        assert_eq!(cfg.christmas_snow_intensity, "normal");
+        assert!(cfg.christmas_optical_prism);
+        assert!(cfg.christmas_fairy_lights);
+        assert!(cfg.christmas_context_vial);
+        assert!(cfg.christmas_home_dashboard);
         assert_eq!(
             cfg.quick_phrases,
             vec![
@@ -292,6 +383,41 @@ mod enhancement_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn christmas_theme_options_normalize_invalid_values_and_preserve_legacy_defaults() {
+        let legacy = json!({
+            "watchdogIdleSec": 120,
+            "watchdogCountdownSec": 5,
+            "watchdogMaxRetriesPerTask": 2
+        });
+        let cfg: EnhancementConfig = serde_json::from_value(legacy).unwrap();
+        assert!(!cfg.christmas_theme_enabled);
+        assert_eq!(cfg.christmas_theme_preset, "aurora");
+        assert_eq!(cfg.christmas_snow_intensity, "normal");
+        assert!(cfg.christmas_optical_prism);
+        assert!(cfg.christmas_fairy_lights);
+        assert!(cfg.christmas_context_vial);
+        assert!(cfg.christmas_home_dashboard);
+
+        let invalid = json!({
+            "watchdogIdleSec": 120,
+            "watchdogCountdownSec": 5,
+            "watchdogMaxRetriesPerTask": 2,
+            "christmasThemeEnabled": true,
+            "christmasThemePreset": "invalid-preset",
+            "christmasSnowIntensity": "blizzard-999",
+            "christmasMascotEnabled": true,
+            "christmasMascotCharacter": "dragon",
+            "christmasMascots": ["santa", "penguin"]
+        });
+        let normalized: EnhancementConfig = serde_json::from_value(invalid).unwrap();
+        assert!(normalized.christmas_theme_enabled);
+        assert_eq!(normalized.christmas_theme_preset, "aurora");
+        assert_eq!(normalized.christmas_snow_intensity, "normal");
+        assert!(normalized.christmas_context_vial);
+        assert!(normalized.christmas_home_dashboard);
     }
 }
 

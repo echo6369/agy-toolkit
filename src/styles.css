@@ -189,6 +189,50 @@ body,
   flex-wrap: wrap;
 }
 
+.usage-page-header {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+
+.usage-page-header > div:first-child {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.usage-page-header .page-desc {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-toolbar {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.usage-toolbar .select {
+  padding: 6px 8px;
+  font-size: 12.5px;
+}
+
+.usage-select-source {
+  width: 118px;
+}
+
+.usage-select-model {
+  width: 148px;
+}
+
+@media (max-width: 1060px) {
+  .usage-page-header {
+    flex-wrap: wrap;
+  }
+  .usage-toolbar {
+    flex-wrap: wrap;
+  }
+}
+
 .page-title {
   font-size: 18px;
   font-weight: 700;
@@ -445,6 +489,11 @@ body,
 .pill-blue {
   background: rgba(56, 189, 248, 0.16);
   color: #7dd3fc;
+}
+
+.pill-purple {
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
 }
 
 .pill-gray {
@@ -708,6 +757,47 @@ body,
   background: #35181c;
 }
 
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 8, 14, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 9000;
+}
+
+.modal-panel {
+  width: min(760px, 100%);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.modal-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: grid;
+  gap: 10px;
+}
+
 .split-2 {
   display: grid;
   grid-template-columns: 330px 1fr;
@@ -881,3 +971,126 @@ body,
 .review-current > span { max-width: 50%; }
 @media (max-width: 720px) { .review-efforts .review-field { grid-template-columns: 1fr; } }
 .quick-phrase-settings { display:grid; gap:6px; margin:12px 0; }
+
+/* ===== 圣诞光学主题（AgyToolkit 同步节日点缀与设置预览） ===== */
+.app-shell {
+  position: relative;
+}
+
+.toolkit-xmas-aurora {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 150px;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0.72;
+  transition: opacity 0.35s ease;
+}
+
+.app-shell[data-xmas-preset="aurora"] {
+  --accent: #34d399;
+  --accent-dim: rgba(52, 211, 153, 0.14);
+}
+.app-shell[data-xmas-preset="aurora"] .toolkit-xmas-aurora {
+  background:
+    radial-gradient(60% 110% at 18% -15%, rgba(45, 212, 191, 0.2), transparent 65%),
+    radial-gradient(54% 110% at 86% -15%, rgba(251, 191, 36, 0.14), transparent 62%);
+}
+.app-shell[data-xmas-preset="aurora"] .brand-badge {
+  background: linear-gradient(135deg, #059669, #fbbf24);
+  box-shadow: 0 0 18px rgba(52, 211, 153, 0.35);
+}
+.app-shell[data-xmas-preset="aurora"] .nav-item.active {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+.app-shell[data-xmas-preset="fireside"] {
+  --accent: #fb7185;
+  --accent-dim: rgba(244, 63, 94, 0.14);
+}
+.app-shell[data-xmas-preset="fireside"] .toolkit-xmas-aurora {
+  background:
+    radial-gradient(60% 110% at 20% -15%, rgba(244, 63, 94, 0.2), transparent 65%),
+    radial-gradient(56% 110% at 82% -15%, rgba(245, 158, 11, 0.18), transparent 62%);
+}
+.app-shell[data-xmas-preset="fireside"] .brand-badge {
+  background: linear-gradient(135deg, #e11d48, #f59e0b);
+  box-shadow: 0 0 18px rgba(244, 63, 94, 0.35);
+}
+.app-shell[data-xmas-preset="fireside"] .nav-item.active {
+  color: #fda4af;
+  border-color: rgba(251, 113, 133, 0.32);
+}
+
+.app-shell[data-xmas-preset="frost"] {
+  --accent: #7dd3fc;
+  --accent-dim: rgba(125, 211, 252, 0.14);
+}
+.app-shell[data-xmas-preset="frost"] .toolkit-xmas-aurora {
+  background: radial-gradient(65% 110% at 50% -18%, rgba(186, 230, 253, 0.16), transparent 66%);
+}
+.app-shell[data-xmas-preset="frost"] .brand-badge {
+  background: linear-gradient(135deg, #0284c7, #bae6fd);
+  box-shadow: 0 0 18px rgba(125, 211, 252, 0.35);
+}
+
+.app-shell[data-xmas-preset] .card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.xmas-config-card {
+  display: grid;
+  gap: 14px;
+}
+
+.xmas-control-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.xmas-control-row {
+  display: grid;
+  gap: 6px;
+}
+
+.xmas-control-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.xmas-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.xmas-module-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.xmas-module-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.xmas-module-chip.active {
+  color: var(--text);
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}

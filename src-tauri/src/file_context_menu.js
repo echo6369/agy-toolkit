@@ -1,4 +1,4 @@
-(() => {
+((nonce, apps) => {
   const KEY = '__agyToolkitFileMenu';
   if (window[KEY] && typeof window[KEY].destroy === 'function') {
     try { window[KEY].destroy(); } catch {}
@@ -185,7 +185,7 @@
   }
 
   function showToast(msg, isErr) {
-    if (!msg) return;
+    if (!state.enabled || !msg) return;
     ensureStyle();
     if (!state.toastEl || !state.toastEl.isConnected) {
       const t = document.createElement('div');
@@ -408,45 +408,19 @@
     return '';
   }
 
-  function readFiberFileHint(el, maxDepth = 22) {
-    if (!el || typeof el !== 'object') return '';
+  // 主世界只提供 React 显示数据。所有路径仍由 Rust 校验后才执行。
+  function readContextMetadata(ev) {
+    const root = document.documentElement;
+    const raw = root.getAttribute('data-agyt-file-context-hint');
+    root.removeAttribute('data-agyt-file-context-hint');
+    if (!raw) return {};
     try {
-      const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber') || k.startsWith('__reactProps'));
-      if (!fk || !el[fk]) return '';
-      let cur = el[fk];
-      for (let d = 0; d < maxDepth && cur; d++, cur = cur.return) {
-        if (typeof cur.key === 'string' && (cur.key.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(cur.key) || cur.key.startsWith('/'))) {
-          return cur.key;
-        }
-        const p = cur.memoizedProps || (d === 0 ? cur : null);
-        if (!p || typeof p !== 'object') continue;
-        const direct = p.fileUri || p.uri || p.filePath || p.absoluteUri || p.href ||
-          p['data-uri'] || p['data-active-file-uri'] || p['data-file-uri'];
-        if (typeof direct === 'string' && (direct.startsWith('file://') || /[\\/]/.test(direct))) {
-          return direct;
-        }
-        if (p.fileDiff && typeof p.fileDiff.uri === 'string') {
-          return p.fileDiff.uri;
-        }
-        const resObj = p.parsedUri || p.resource;
-        if (resObj && typeof resObj === 'object') {
-          const objPath = resObj.fsPath || resObj.path || '';
-          if (typeof objPath === 'string' && (objPath.startsWith('file://') || /[\\/]/.test(objPath))) {
-            return objPath;
-          }
-        }
-        if (Array.isArray(p.artifactUris) && typeof p.artifactUris[0] === 'string') {
-          return p.artifactUris[0];
-        }
-        if (typeof p.title === 'string' && (p.title.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(p.title) || p.title.startsWith('/'))) {
-          return p.title;
-        }
-      }
-    } catch {}
-    return '';
+      const hints = JSON.parse(raw);
+      return hints.eventTime === ev.timeStamp ? hints : {};
+    } catch { return {}; }
   }
 
-  function discoverWorkspaceRoot() {
+  function discoverWorkspaceRoot(workspaceHint) {
     if (location.href !== state.lastHref) {
       state.lastHref = location.href;
       state.cachedWsRoot = '';
@@ -458,30 +432,12 @@
       if (proj && (proj.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(proj) || proj.startsWith('/'))) {
         const parsed = parseFileUriToPath(proj).filePath;
         if (parsed) {
-          state.cachedWsRoot = parsed;
-          return parsed;
+          state.cachedWsRoot = proj;
+          return proj;
         }
       }
     } catch {}
-    try {
-      const composer = document.querySelector('[data-testid="agent-input-box"]') || document.querySelector('[contenteditable="true"][aria-label="Message input"]');
-      if (composer) {
-        const fk = Object.keys(composer).find((k) => k.startsWith('__reactFiber'));
-        let cur = fk ? composer[fk] : null;
-        for (let i = 0; i < 10 && cur; i++, cur = cur.return) {
-          const wsScripts = cur.memoizedProps?.agentScripts?.workspaceScriptsDir;
-          if (typeof wsScripts === 'string' && wsScripts.startsWith('file://')) {
-            const decoded = parseFileUriToPath(wsScripts).filePath;
-            const trimmed = decoded.replace(/[\\/]\.(?:agents|gemini)(?:[\\/]agents)?$/i, '');
-            if (trimmed && trimmed !== decoded) {
-              state.cachedWsRoot = trimmed;
-              return trimmed;
-            }
-          }
-        }
-      }
-    } catch {}
-    return '';
+    return workspaceHint || '';
   }
 
   function looksLikeFilePathString(raw) {
@@ -490,7 +446,7 @@
     if (/^https?:\/\//i.test(s)) return null;
     if (/^(?:file|vscode-file|antigravity-ide):\/\//i.test(s)) {
       const parsed = parseFileUriToPath(s);
-      return parsed.filePath ? parsed : null;
+      return parsed.filePath ? { ...parsed, rawUri: s } : null;
     }
     // Windows 绝对路径（含盘符文件或文件夹，支持少量空格）
     if (/^[A-Za-z]:[\\/][^<>"|?*]+$/.test(s)) {
@@ -551,7 +507,7 @@
     return null;
   }
 
-  function extractFileTarget(startNode, clientX, clientY, selectedText) {
+  function extractFileTarget(startNode, clientX, clientY, selectedText, hints) {
     const el = startNode && startNode.nodeType === 1 ? startNode : startNode?.parentElement;
     if (!el) return null;
     if (el.closest(`#${MENU_ID}, #${SUBMENU_ID}, [contenteditable="true"], textarea, input`)) return null;
@@ -584,7 +540,7 @@
           rawRef = nested.getAttribute('data-uri') || nested.getAttribute('href') || nested.getAttribute('title') || '';
         }
       }
-      if (!rawRef) rawRef = readFiberFileHint(pill);
+      if (!rawRef && typeof hints.pill === 'string') rawRef = hints.pill;
       if (rawRef && !/^https?:\/\//i.test(rawRef)) {
         const parsed = parseFileUriToPath(rawRef);
         if (parsed.filePath) {
@@ -597,7 +553,7 @@
           }
           return {
             filePath: parsed.filePath,
-            rawUri: rawRef.startsWith('file://') ? rawRef : '',
+            rawUri: /^(?:file|antigravity-ide|vscode-file):\/\//i.test(rawRef) ? rawRef : '',
             lineStart,
             lineEnd,
             element: pill,
@@ -635,13 +591,13 @@
     }
 
     // 5. 直接尝试向上读取 React Fiber（兜底侧边栏文件列表、自定义文件按钮等）
-    const fiberHint = readFiberFileHint(el, 10);
+    const fiberHint = typeof hints.file === 'string' ? hints.file : '';
     if (fiberHint && !/^https?:\/\//i.test(fiberHint)) {
       const parsed = parseFileUriToPath(fiberHint);
       if (parsed.filePath) {
         return {
           filePath: parsed.filePath,
-          rawUri: fiberHint.startsWith('file://') ? fiberHint : '',
+          rawUri: /^(?:file|antigravity-ide|vscode-file):\/\//i.test(fiberHint) ? fiberHint : '',
           lineStart: parsed.lineStart,
           lineEnd: parsed.lineEnd,
           element: el,
@@ -681,17 +637,8 @@
 
   function invokeNativeFileAction(action, meta, extra = {}) {
     return new Promise((resolve) => {
-      const wsHint = discoverWorkspaceRoot();
+      const wsHint = discoverWorkspaceRoot(meta.workspaceHint);
       if (typeof window.__agyToolkitFileAction !== 'function') {
-        // 兜底：若宿主暴露 electronNative，至少支持 reveal
-        if (action === 'reveal' && window.electronNative && typeof window.electronNative.revealInFilePicker === 'function') {
-          try {
-            window.electronNative.revealInFilePicker(meta.rawUri || meta.filePath);
-            showToast('已在文件资源管理器中打开', false);
-            resolve({ ok: true });
-            return;
-          } catch {}
-        }
         showToast('正在连接 AGY 工具箱本地通道，请稍后再试', true);
         resolve({ ok: false, error: 'bridge_not_ready' });
         return;
@@ -706,10 +653,11 @@
         window.__agyToolkitFileAction(JSON.stringify({
           id,
           action,
-          path: meta.filePath,
+          path: meta.rawUri || meta.filePath,
           workspaceHint: wsHint || null,
           lineStart: meta.lineStart || null,
           ...extra,
+          nonce,
         }));
       } catch (e) {
         clearTimeout(timer);
@@ -778,6 +726,7 @@
     }
     if (onClick) {
       btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         onClick(e);
@@ -941,7 +890,7 @@
     }));
 
     // 6. 复制相对路径（位于当前工作区内时显示）
-    const wsRoot = discoverWorkspaceRoot();
+    const wsRoot = parseFileUriToPath(discoverWorkspaceRoot(meta.workspaceHint)).filePath;
     const relPath = computeRelativePath(meta.filePath, wsRoot);
     if (relPath && relPath !== meta.filePath) {
       menu.appendChild(createMenuItem({
@@ -964,9 +913,8 @@
       onClick: async () => {
         closeMenus();
         const res = await invokeNativeFileAction('copyContent', meta);
-        if (res.ok && typeof res.content === 'string') {
-          const ok = await copyText(res.content);
-          showToast(ok ? '已复制文件内容' : '写入剪贴板失败', !ok);
+        if (res.ok) {
+          showToast('已复制文件内容', false);
         } else if (res.error !== 'bridge_not_ready') {
           showToast(res.error || '读取文件内容失败', true);
         }
@@ -1004,14 +952,17 @@
 
   // ── 全局事件监听 ──
   function onContextMenu(ev) {
+    if (!ev.isTrusted) return;
     if (!state.enabled) return;
     let selectedText = '';
     try { selectedText = String(window.getSelection?.()?.toString?.() || '').trim(); } catch {}
-    const meta = extractFileTarget(ev.target, ev.clientX, ev.clientY, selectedText);
+    const hints = readContextMetadata(ev);
+    const meta = extractFileTarget(ev.target, ev.clientX, ev.clientY, selectedText, hints);
     if (!meta) {
       closeMenus();
       return;
     }
+    meta.workspaceHint = typeof hints.workspace === 'string' ? hints.workspace : null;
     ev.preventDefault();
     ev.stopPropagation();
     openMainMenu(ev.clientX || 0, ev.clientY || 0, meta, selectedText);
@@ -1064,15 +1015,23 @@
       }
     },
     destroy() {
+      state.enabled = false;
       closeMenus();
       document.removeEventListener('contextmenu', onContextMenu, true);
       document.removeEventListener('mousedown', onMouseDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', onBlurOrScroll);
       window.removeEventListener('scroll', onBlurOrScroll, true);
+      clearTimeout(state.toastTimer);
+      for (const { timer, resolve } of state.pendingActions.values()) {
+        clearTimeout(timer);
+        resolve({ ok: false, error: '本地文件通道已关闭' });
+      }
+      state.pendingActions.clear();
       if (state.toastEl) state.toastEl.remove();
       if (styleEl.parentElement) styleEl.remove();
       delete window[KEY];
     },
   };
-})();
+  window[KEY].sync(true, apps);
+})

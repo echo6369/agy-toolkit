@@ -60,6 +60,8 @@ export function AccountsView({
   const [color, setColor] = useState(PRESET_COLORS[0]);
   const [captureNow, setCaptureNow] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const accountActionsDisabled = busyId !== null || adding;
   const [manualRetryMap, setManualRetryMap] = useState<Record<string, string>>({});
   const [currentEmail, setCurrentEmail] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -100,6 +102,7 @@ export function AccountsView({
       notify(t.accounts.nameRequiredAdd, true);
       return;
     }
+    setAdding(true);
     try {
       const created = await api.addAccount({ name: finalName, note, color, captureNow });
       setName("");
@@ -109,9 +112,11 @@ export function AccountsView({
           ? t.accounts.createdWithCapture(created.email)
           : t.accounts.createdSlotOnly
       );
-      load();
+      await load();
     } catch (e) {
       notify(String(e), true);
+    } finally {
+      setAdding(false);
     }
   };
 
@@ -155,7 +160,7 @@ export function AccountsView({
     try {
       const updated = await api.captureAccountCredential(acc.id);
       notify(t.accounts.capturedCredential(updated.name, updated.email));
-      load();
+      await load();
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -169,9 +174,14 @@ export function AccountsView({
       return;
     }
     // 已有凭据时，先实时读取当前登录邮箱并弹出二次确认框防误覆盖
-    const liveEmail = await api.getCurrentLoginEmail().catch(() => currentEmail);
-    setCurrentEmail(liveEmail);
-    setConfirmDialog({ kind: "overwrite-capture", acc, liveEmail });
+    setBusyId(acc.id);
+    try {
+      const liveEmail = await api.getCurrentLoginEmail().catch(() => currentEmail);
+      setCurrentEmail(liveEmail);
+      setConfirmDialog({ kind: "overwrite-capture", acc, liveEmail });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleSwitch = async (acc: AccountProfile) => {
@@ -179,7 +189,7 @@ export function AccountsView({
     try {
       await api.switchAccount(acc.id);
       notify(t.accounts.switchedAccount(acc.name));
-      load();
+      await load();
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -287,7 +297,7 @@ export function AccountsView({
             value={note}
             onChange={(e) => setNote(e.target.value)}
           />
-          <button className="btn btn-primary" onClick={handleAdd}>
+          <button className="btn btn-primary" disabled={accountActionsDisabled} onClick={handleAdd}>
             <Plus size={14} /> {t.accounts.addBtn}
           </button>
         </div>
@@ -431,7 +441,7 @@ export function AccountsView({
                         <button
                           className="btn btn-primary"
                           style={{ padding: "4px 10px", fontSize: 12, marginLeft: 8 }}
-                          disabled={busyId === acc.id}
+                          disabled={accountActionsDisabled}
                           onClick={() => saveEdit(acc)}
                         >
                           <Check size={13} /> {t.accounts.save}
@@ -501,7 +511,7 @@ export function AccountsView({
                   <div className="toolbar">
                     <button
                       className="btn"
-                      disabled={busyId === acc.id}
+                      disabled={accountActionsDisabled}
                       onClick={() => startEdit(acc)}
                       title={t.accounts.editBtnTitle}
                     >
@@ -509,7 +519,7 @@ export function AccountsView({
                     </button>
                     <button
                       className="btn"
-                      disabled={busyId === acc.id}
+                      disabled={accountActionsDisabled}
                       onClick={() => handleCaptureClick(acc)}
                       title={
                         acc.hasVault
@@ -521,7 +531,7 @@ export function AccountsView({
                     </button>
                     <button
                       className="btn btn-primary"
-                      disabled={busyId === acc.id || !acc.hasVault}
+                      disabled={accountActionsDisabled || !acc.hasVault}
                       onClick={() => handleSwitch(acc)}
                     >
                       <Play size={14} />
@@ -529,6 +539,7 @@ export function AccountsView({
                     </button>
                     <button
                       className="btn btn-danger"
+                      disabled={accountActionsDisabled}
                       onClick={() => handleDeleteClick(acc)}
                       title={t.accounts.deleteBtnTitle}
                     >
@@ -569,6 +580,7 @@ export function AccountsView({
                       <button
                         className="btn"
                         style={{ padding: "2px 8px", fontSize: 11.5 }}
+                        disabled={accountActionsDisabled}
                         onClick={() => setRetryAfter(acc, null)}
                       >
                         {t.accounts.clear}
@@ -580,6 +592,7 @@ export function AccountsView({
                     <button
                       className="btn"
                       style={{ padding: "4px 9px", fontSize: 12 }}
+                      disabled={accountActionsDisabled}
                       onClick={() => markPlus5Hours(acc)}
                     >
                       {t.accounts.plus5hBtn}
@@ -599,6 +612,7 @@ export function AccountsView({
                     <button
                       className="btn"
                       style={{ padding: "4px 9px", fontSize: 12 }}
+                      disabled={accountActionsDisabled}
                       onClick={() => handleManualTime(acc)}
                     >
                       {t.accounts.setReminderBtn}
@@ -724,6 +738,7 @@ export function AccountsView({
               {confirmDialog.kind === "overwrite-capture" ? (
                 <button
                   className="btn btn-primary"
+                  disabled={accountActionsDisabled}
                   onClick={() => {
                     const target = confirmDialog.acc;
                     setConfirmDialog(null);
@@ -735,6 +750,7 @@ export function AccountsView({
               ) : (
                 <button
                   className="btn btn-danger"
+                  disabled={accountActionsDisabled}
                   onClick={() => {
                     const target = confirmDialog.acc;
                     setConfirmDialog(null);

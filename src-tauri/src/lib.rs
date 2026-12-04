@@ -23,6 +23,24 @@ use uuid::Uuid;
 
 struct ToolkitState {
     data: Mutex<AppStateData>,
+    account_operation: Mutex<()>,
+}
+
+async fn run_account_operation<T: Send + 'static>(
+    app: tauri::AppHandle,
+    operation: impl FnOnce(&ToolkitState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ToolkitState>();
+        // 排队、凭据读写和状态提交均在同一个阻塞任务内，命令等待被取消时也不会提前释放锁。
+        let _guard = state
+            .account_operation
+            .lock()
+            .map_err(|_| "账号操作锁异常".to_string())?;
+        operation(&state)
+    })
+    .await
+    .map_err(|e| format!("账号操作任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -69,8 +87,8 @@ async fn get_accounts(state: State<'_, ToolkitState>) -> Result<Vec<AccountProfi
 }
 
 #[tauri::command]
-async fn get_current_login_email() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(accounts::read_current_login_email)
+async fn get_current_login_email(app: tauri::AppHandle) -> Option<String> {
+    run_account_operation(app, |_| Ok(accounts::read_current_login_email()))
         .await
         .ok()
         .flatten()
@@ -78,7 +96,20 @@ async fn get_current_login_email() -> Option<String> {
 
 #[tauri::command]
 async fn add_account(
-    state: State<'_, ToolkitState>,
+    app: tauri::AppHandle,
+    name: String,
+    note: String,
+    color: String,
+    capture_now: bool,
+) -> Result<AccountProfile, String> {
+    run_account_operation(app, move |state| {
+        add_account_profile(state, name, note, color, capture_now)
+    })
+    .await
+}
+
+fn add_account_profile(
+    state: &ToolkitState,
     name: String,
     note: String,
     color: String,
@@ -86,10 +117,7 @@ async fn add_account(
 ) -> Result<AccountProfile, String> {
     let id = Uuid::new_v4().to_string();
     let captured_email = if capture_now {
-        let id_clone = id.clone();
-        tauri::async_runtime::spawn_blocking(move || accounts::snapshot_current_credential(&id_clone))
-            .await
-            .map_err(|e| format!("捕获凭据任务异常: {e}"))??
+        accounts::snapshot_current_credential(&id)?
     } else {
         None
     };
@@ -148,21 +176,20 @@ fn update_account(
 
 #[tauri::command]
 async fn capture_account_credential(
-    state: State<'_, ToolkitState>,
+    app: tauri::AppHandle,
     id: String,
 ) -> Result<AccountProfile, String> {
-    let id_clone = id.clone();
-    let detected_email =
-        tauri::async_runtime::spawn_blocking(move || accounts::snapshot_current_credential(&id_clone))
-            .await
-            .map_err(|e| format!("捕获凭据任务异常: {e}"))??;
+    run_account_operation(app, move |state| capture_account_profile(state, id)).await
+}
 
+fn capture_account_profile(state: &ToolkitState, id: String) -> Result<AccountProfile, String> {
     let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
     let idx = data
         .accounts
         .iter()
         .position(|a| a.id == id)
         .ok_or_else(|| "未找到该账号".to_string())?;
+    let detected_email = accounts::snapshot_current_credential(&id)?;
     if detected_email.is_some() {
         data.accounts[idx].email = detected_email;
     }
@@ -175,22 +202,8 @@ async fn capture_account_credential(
 }
 
 #[tauri::command]
-async fn switch_account(state: State<'_, ToolkitState>, id: String) -> Result<AccountProfile, String> {
-    let mut snapshot = {
-        let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
-        data.clone()
-    };
-    let (new_state, profile) = tauri::async_runtime::spawn_blocking(move || {
-        let prof = accounts::switch_to_account(&mut snapshot, &id)?;
-        Ok::<_, String>((snapshot, prof))
-    })
-    .await
-    .map_err(|e| format!("切换账号任务异常: {e}"))??;
-
-    if let Ok(mut data) = state.data.lock() {
-        *data = new_state;
-    }
-    Ok(profile)
+async fn switch_account(app: tauri::AppHandle, id: String) -> Result<AccountProfile, String> {
+    run_account_operation(app, move |state| accounts::switch_to_account(&state.data, &id)).await
 }
 
 #[tauri::command]
@@ -210,14 +223,20 @@ async fn get_usage_dashboard(
     state: State<'_, ToolkitState>,
     range: String,
     model_filter: Option<String>,
+    source_filter: Option<String>,
 ) -> Result<UsageDashboard, String> {
-    // 只短暂持有锁拷贝单价表，SQLite 全盘扫描放到后台线程池，绝不阻塞 UI 与其他 Tab
+    // 只短暂持有锁拷贝单价表，SQLite / JSONL 全盘扫描放到后台线程池，绝不阻塞 UI 与其他 Tab
     let prices = {
         let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
         data.model_prices.clone()
     };
     tauri::async_runtime::spawn_blocking(move || {
-        usage::build_usage_dashboard(&range, model_filter.as_deref(), &prices)
+        usage::build_usage_dashboard(
+            &range,
+            model_filter.as_deref(),
+            source_filter.as_deref(),
+            &prices,
+        )
     })
     .await
     .map_err(|e| format!("用量统计计算异常: {e}"))?
@@ -251,19 +270,21 @@ async fn save_enhancement_config(
     state: State<'_, ToolkitState>,
     config: EnhancementConfig,
 ) -> Result<String, String> {
-    {
+    let version = {
         let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
         let previous = std::mem::replace(&mut data.enhancement, config.clone());
         if let Err(err) = storage::save_state(&data) {
             data.enhancement = previous;
             return Err(err);
         }
+        let version = cdp::CONFIG_VERSION.fetch_add(1, Ordering::SeqCst) + 1;
         if !config.watchdog_enabled {
             watchdog_monitor::reset_global_monitor();
         }
         let _ = app.emit("enhancements:saved", &config);
-    }
-    let res = tauri::async_runtime::spawn_blocking(move || cdp::sync_inject_enhancements(&config))
+        version
+    };
+    let res = tauri::async_runtime::spawn_blocking(move || cdp::sync_inject_enhancements(&config, version))
         .await
         .map_err(|e| format!("同步配置异常: {e}"))?;
     match res {
@@ -274,11 +295,11 @@ async fn save_enhancement_config(
 
 #[tauri::command]
 async fn apply_enhancements_now(state: State<'_, ToolkitState>) -> Result<String, String> {
-    let cfg = {
+    let (cfg, version) = {
         let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
-        data.enhancement.clone()
+        (data.enhancement.clone(), cdp::CONFIG_VERSION.load(Ordering::SeqCst))
     };
-    tauri::async_runtime::spawn_blocking(move || cdp::sync_inject_enhancements(&cfg))
+    tauri::async_runtime::spawn_blocking(move || cdp::sync_inject_enhancements(&cfg, version))
         .await
         .map_err(|e| format!("同步增强配置异常: {e}"))?
 }
@@ -343,22 +364,58 @@ async fn inspect_proxy_status(mode: String, manual_url: String) -> Result<ProxyD
         .map_err(|e| format!("检测代理状态异常: {e}"))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestartAgyResult {
+    applied_proxy_url: Option<String>,
+}
+
 #[tauri::command]
-async fn restart_current_agy(state: State<'_, ToolkitState>) -> Result<String, String> {
-    let cfg = {
-        let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
-        data.enhancement.clone()
-    };
-    tauri::async_runtime::spawn_blocking(move || {
+async fn restart_current_agy(app: tauri::AppHandle) -> Result<RestartAgyResult, String> {
+    run_account_operation(app, |state| {
         accounts::stop_my_agy_instance()?;
-        let applied = accounts::launch_official_agy(&cfg)?;
-        match applied {
-            Some(url) => Ok(format!("已安全重启 Antigravity（免 TUN 代理：{url}）")),
-            None => Ok("已安全重启当前 Antigravity 实例".to_string()),
-        }
+        let cfg = state
+            .data
+            .lock()
+            .map_err(|_| "状态锁异常".to_string())?
+            .enhancement
+            .clone();
+        let applied_proxy_url = accounts::launch_official_agy(&cfg)?;
+        Ok(RestartAgyResult { applied_proxy_url })
     })
     .await
-    .map_err(|e| format!("重启任务异常: {e}"))?
+}
+
+fn needs_background_enhancement_sync(cfg: &EnhancementConfig) -> bool {
+    cfg.localize_zh
+        || cfg.translate_thought_zh
+        || cfg.show_metrics_bar
+        || cfg.file_context_menu
+        || cfg.christmas_theme_enabled
+        || (cfg.quick_phrases_enabled && !cfg.quick_phrases.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn christmas_theme_alone_needs_background_enhancement_sync() {
+    let mut cfg = EnhancementConfig {
+        show_metrics_bar: false,
+        ..Default::default()
+    };
+    assert!(!cfg.watchdog_enabled);
+    assert!(!needs_background_enhancement_sync(&cfg));
+    cfg.christmas_theme_enabled = true;
+    assert!(needs_background_enhancement_sync(&cfg));
+}
+
+fn exit_toolkit(app: tauri::AppHandle) {
+    static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    if !EXIT_REQUESTED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            cdp::notify_host_offline();
+            app.exit(0);
+        });
+    }
 }
 
 fn notify_windows_balloon(title: &str, body: &str) {
@@ -444,12 +501,26 @@ pub fn run() {
         None => return,
     };
 
-    let initial = storage::load_state();
+    let initial = match storage::load_state() {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("{err}");
+            #[cfg(windows)]
+            {
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+                let message: Vec<_> = err.encode_utf16().chain(Some(0)).collect();
+                unsafe { MessageBoxW(None, PCWSTR(message.as_ptr()), w!("AgyToolkit"), MB_ICONERROR) };
+            }
+            return;
+        }
+    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(ToolkitState {
             data: Mutex::new(initial),
+            account_operation: Mutex::new(()),
         })
         .setup(|app| {
             // 系统托盘菜单：打开主界面 / 暂停或恢复防卡死 / 退出
@@ -477,13 +548,14 @@ pub fn run() {
                                 let enabled = !data.enhancement.watchdog_enabled;
                                 data.enhancement.watchdog_enabled = enabled;
                                 if storage::save_state(&data).is_ok() {
+                                    let version = cdp::CONFIG_VERSION.fetch_add(1, Ordering::SeqCst) + 1;
                                     if !enabled {
                                         watchdog_monitor::reset_global_monitor();
                                     }
                                     if let Some(w) = app.get_webview_window("main") {
                                         let _ = w.emit("tray:watchdog-toggled", enabled);
                                     }
-                                    Some(data.enhancement.clone())
+                                    Some((data.enhancement.clone(), version))
                                 } else {
                                     data.enhancement.watchdog_enabled = !enabled;
                                     None
@@ -492,14 +564,17 @@ pub fn run() {
                                 None
                             }
                         };
-                        if let Some(cfg) = cfg_opt {
+                        if let Some((cfg, version)) = cfg_opt {
                             std::thread::spawn(move || {
-                                let _ = cdp::sync_inject_enhancements(&cfg);
+                                let _ = cdp::sync_inject_enhancements(&cfg, version);
                             });
                         }
                     }
                     "quit" => {
-                        app.exit(0);
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                        exit_toolkit(app.clone());
                     }
                     _ => {}
                 })
@@ -537,17 +612,20 @@ pub fn run() {
                         .data
                         .lock()
                         .ok()
-                        .map(|d| (d.enhancement.clone(), d.accounts.clone()));
-                    if let Some((cfg, accounts)) = snapshot {
+                        .map(|d| (d.enhancement.clone(), d.accounts.clone(), cdp::CONFIG_VERSION.load(Ordering::SeqCst)));
+                    if let Some((cfg, accounts, version)) = snapshot {
                         if cfg.watchdog_enabled {
                             let (evt_opt, monitor_snap, new_alerts) =
-                                cdp::sync_inject_and_monitor(&cfg);
-                            // CDP 同步期间可能已通过托盘或设置页关闭防卡死。
+                                cdp::sync_inject_and_monitor(&cfg, version);
+                            // CDP 同步期间可能已通过托盘或设置页修改/关闭防卡死，版本号变更时放弃回写旧快照。
                             if let Some(mut data) = state
                                 .data
                                 .lock()
                                 .ok()
-                                .filter(|d| d.enhancement.watchdog_enabled)
+                                .filter(|d| {
+                                    d.enhancement.watchdog_enabled
+                                        && cdp::CONFIG_VERSION.load(Ordering::SeqCst) == version
+                                })
                             {
                                 let window = app_handle.get_webview_window("main");
                                 if let Some(w) = &window {
@@ -572,17 +650,9 @@ pub fn run() {
                                         let _ = storage::save_state(&data);
                                     }
                                 }
-                            } else {
-                                // 若本次 CDP 同步期间用户刚刚关闭防卡死，清理本次 poll 写入的快照，防止残留
-                                watchdog_monitor::reset_global_monitor();
                             }
-                        } else if cfg.localize_zh
-                            || cfg.translate_thought_zh
-                            || cfg.show_metrics_bar
-                            || cfg.file_context_menu
-                            || (cfg.quick_phrases_enabled && !cfg.quick_phrases.is_empty())
-                        {
-                            let _ = cdp::sync_inject_enhancements(&cfg);
+                        } else if needs_background_enhancement_sync(&cfg) {
+                            let _ = cdp::sync_inject_enhancements(&cfg, version);
                         }
 
                         let now = chrono::Utc::now();
@@ -620,15 +690,27 @@ pub fn run() {
             let app_handle2 = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
-                let enabled = app_handle2
+                let cfg_opt = app_handle2
                     .state::<ToolkitState>()
                     .data
                     .lock()
                     .ok()
-                    .map(|d| d.enhancement.translate_thought_zh)
-                    .unwrap_or(false);
-                if enabled {
-                    let _ = cdp::process_pending_thought_translations();
+                    .and_then(|d| {
+                        d.enhancement
+                            .translate_thought_zh
+                            .then(|| d.enhancement.clone())
+                    });
+                if let Some(cfg) = cfg_opt {
+                    // 优先使用工具箱配置的代理，其次回退读取当前 Windows 系统代理（代理不可达时内部自动降级直连）
+                    let proxy_url = proxy::resolve_launch_proxy_url(&cfg).or_else(|| {
+                        let (sys_enabled, sys_raw) = proxy::read_windows_system_proxy();
+                        if sys_enabled {
+                            sys_raw.as_deref().and_then(proxy::normalize_proxy_url)
+                        } else {
+                            None
+                        }
+                    });
+                    let _ = cdp::process_pending_thought_translations(proxy_url.as_deref());
                 }
             });
 
@@ -680,7 +762,9 @@ pub fn run() {
                         );
                     }
                 } else {
-                    window.app_handle().exit(0);
+                    api.prevent_close();
+                    let _ = window.hide();
+                    exit_toolkit(window.app_handle().clone());
                 }
             }
         })

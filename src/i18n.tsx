@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import type { UsageSourceFilter } from "./types";
 
 export type Locale = "zh" | "en";
 
@@ -18,7 +19,7 @@ function detectInitialLocale(): Locale {
 const zh = {
   app: {
     windowTitle: "AgyToolkit · AGY 工具箱",
-    brandSub: "AGY 纯本地工具箱 v0.1",
+    brandSub: "AGY 纯本地工具箱",
     navUsage: "用量统计",
     navAccounts: "账号管理",
     navEnhancements: "增强注入",
@@ -77,6 +78,17 @@ const zh = {
     sandboxNetworkOfflineHint: "默认禁用网络访问，降低沙箱内命令外连风险。",
     sandboxNetworkEnabledHint: "放开工作区沙箱内的网络访问（如拉取依赖或访问远程接口），文件写入仍限制在目标工作区内。",
     sandboxNetworkFullAccessHint: "当前已选择无沙箱完全访问模式，默认允许联网；切回工作区沙箱后将按此处设置生效。",
+    reuseThreadEnabled: "启用（默认，同对话分轨复用热线程）",
+    reuseThreadDisabled: "禁用（每次任务新建独立线程）",
+    reuseThreadEnabledHint: "同一 AGY 对话内，连续执行共用执行线程、连续审核共用只读审核线程，可将 Codex 缓存命中率保持在 90%+。",
+    reuseThreadDisabledHint: "每次调用 Codex 都强制开启全新线程，彻底隔离上下文，但每次需重新冷启动缓存。",
+    ephemeralDisabled: "禁用（默认，允许写入 Codex 会话日志）",
+    ephemeralEnabled: "启用（临时会话，不写入 Codex Desktop 列表）",
+    ephemeralDisabledHint: "桥接会话会同步落盘到 ~/.codex/sessions，支持跨进程续接热线程，且 CC Switch 与 Codex Desktop 均可查看。",
+    ephemeralEnabledHint: "不写入 ~/.codex/sessions，保持 Codex Desktop 列表清爽；AgyToolkit 仍会通过桥接账本完整记录 Codex 消耗。",
+    ephemeralReuseConflictHint: "提示：当前同时开启了「临时会话」与「同对话复用」——跨进程执行的任务因未落盘无法续接原线程，仅同连接内的审核可内存复用；如需执行复用请关闭临时会话。",
+    usageLine: (total: string, hitRate: string, calls: number) =>
+      `消耗 ${total} tokens · 缓存命中 ${hitRate}% · ${calls} 次调用`,
     save: "保存修改",
     saved: "协同偏好已保存",
     reload: "重新读取",
@@ -93,6 +105,8 @@ const zh = {
     fields: {
       executionSandbox: "Codex 执行沙箱",
       executionNetworkAccess: "工作区沙箱联网",
+      reuseThread: "同对话复用 Codex 线程",
+      ephemeralThreads: "桥接临时会话（Ephemeral）",
       defaultModel: "默认模型",
       defaultPlanEffort: "方案审核推理档位",
       apiBaseUrl: "API Base URL",
@@ -157,11 +171,34 @@ const zh = {
   usage: {
     title: "本地用量统计",
     descPrefix: "以只读模式解析本地 ",
+    descSources: (source: UsageSourceFilter): string => {
+      switch (source) {
+        case "agy":
+          return "AGY 会话库";
+        case "codex":
+          return "Codex 会话/协同日志";
+        case "codex_session":
+          return "Codex 会话日志";
+        case "codex_bridge":
+          return "Codex 协同日志";
+        default:
+          return "AGY 会话库 + Codex 会话/协同日志";
+      }
+    },
     descSuffix: "，绝不联网探测，成本按本地参考单价估算",
     rangeToday: "当天",
+    range24h: "最近 24 小时",
     range7d: "最近 7 天",
     range30d: "最近 30 天",
     rangeAll: "全部记录",
+    sourceAll: "全部来源",
+    sourceAgy: "Antigravity",
+    sourceCodex: "Codex 全部",
+    sourceCodexSession: "Codex 会话",
+    sourceCodexBridge: "Codex 协同",
+    badgeAgy: "AGY 会话",
+    badgeCodexSession: "Codex 会话",
+    badgeCodexBridge: "Codex 协同",
     allModels: "全部模型",
     priceTable: "单价表",
     autoRefresh: "自动刷新",
@@ -173,6 +210,25 @@ const zh = {
     pricesSaved: "模型单价已保存，正在重新计算成本",
     kpiCost: "API 成本估算",
     kpiScannedDbs: (n: number) => `扫描 ${n} 个本地会话库`,
+    kpiScannedSources: (
+      source: UsageSourceFilter,
+      agy: number,
+      codex: number,
+      bridge: number
+    ): string => {
+      switch (source) {
+        case "agy":
+          return `AGY ${agy} 库`;
+        case "codex":
+          return `Codex ${codex} 会话 · 协同 ${bridge} 条`;
+        case "codex_session":
+          return `Codex ${codex} 会话`;
+        case "codex_bridge":
+          return `Codex 协同 ${bridge} 条`;
+        default:
+          return `AGY ${agy} 库 · Codex ${codex} 会话 · 协同 ${bridge} 条`;
+      }
+    },
     kpiCalls: "总请求数",
     kpiModels: (n: number) => `涉及 ${n} 个模型`,
     kpiTokens: "真实消耗 Tokens",
@@ -191,7 +247,7 @@ const zh = {
     colCost: "API 成本估算",
     colInput: "新增输入",
     colOutput: "输出",
-    colCacheRead: "缓存命中",
+    colCacheRate: "缓存命中率",
     colSpeed: "速度",
     colTtft: "首字",
     timeUncertain: "时间无法确认",
@@ -326,6 +382,27 @@ const zh = {
     proxyHint: "提示：环境变量仅在启动新进程时生效；切号或点击「保存并重启 AGY 生效」将自动应用",
     proxyRestartedWithProxy: (url: string) => `已保存并重启 AGY（免 TUN 代理：${url}）`,
     proxyRestartedDirect: "已保存并安全重启 AGY（直连模式）",
+    christmasTitle: "圣诞光学主题特效（Christmas Prism）",
+    christmasDesc:
+      "为 Antigravity 注入光学棱镜玻璃质感、阻尼弹簧微动效、三层景深飘雪、输入框积雪冰晶、512K 雪景水瓶与空白首页光学看板；关闭开关即无损还原",
+    christmasCardTitle: "圣诞光学主题与特效定制",
+    christmasApplyBtn: "保存并同步主题",
+    christmasPresetLabel: "光学配色预设",
+    christmasPresetAurora: "极夜极光松林",
+    christmasPresetFireside: "暖炉红金圣诞",
+    christmasPresetFrost: "轻装冰雪氛围",
+    christmasSnowLabel: "景深飘雪强度",
+    christmasSnowOff: "关闭",
+    christmasSnowLight: "微雪",
+    christmasSnowNormal: "标准",
+    christmasSnowHeavy: "大雪",
+    christmasModulesLabel: "特效子模块",
+    christmasOpticalLabel: "光学棱镜质感 + 阻尼弹簧编排",
+    christmasFairyLightsLabel: "输入框积雪与冰霜",
+    christmasVialLabel: "512K 圣诞上下文雪景水瓶",
+    christmasHomeLabel: "空白首页圣诞光学看板",
+    christmasPreviewHint:
+      "提示：512K 雪景瓶会直接融入底栏指标胶囊，空白首页自动呈现热力图与主力模型分布。",
     openAppsTitle: "右键「打开方式」可用程序（自动探测 + 自定义）",
     redetectBtn: "重新探测",
     removeBtn: "移除",
@@ -339,6 +416,8 @@ const zh = {
     countdownSecLabel: "触发前可取消倒计时（秒）",
     countdownSecHint: "支持自定义 1 ~ 60 秒（默认 5 秒）",
     maxRetriesLabel: "单任务累计熔断上限（次）",
+    handoffTitle: "重试后仍卡住时，新建对话继续",
+    handoffDesc: "在原项目新建一次对话，核对工作目录后让它读取原任务记录并继续。",
     maxRetriesHint: "支持自定义 1 ~ 20 次（默认 2 次）",
     savedPendingAgy: "配置已保存（待 Antigravity 启动后自动生效）",
     savedAndSynced: "增强配置已保存并同步到 Antigravity",
@@ -388,7 +467,7 @@ export type Messages = typeof zh;
 const en: Messages = {
   app: {
     windowTitle: "AgyToolkit · Antigravity Companion",
-    brandSub: "Local-First AGY Toolkit v0.1",
+    brandSub: "Local-First AGY Toolkit",
     navUsage: "Usage Stats",
     navAccounts: "Accounts",
     navEnhancements: "Enhancements",
@@ -448,6 +527,17 @@ const en: Messages = {
     sandboxNetworkOfflineHint: "Network access is disabled by default to reduce outbound access from sandboxed commands.",
     sandboxNetworkEnabledHint: "Allows network access inside the workspace sandbox (such as fetching dependencies) while keeping file writes restricted to the target workspace.",
     sandboxNetworkFullAccessHint: "Full access mode already allows network access; this setting applies when using the workspace sandbox.",
+    reuseThreadEnabled: "Enabled (default, split-track thread reuse)",
+    reuseThreadDisabled: "Disabled (start a fresh thread every run)",
+    reuseThreadEnabledHint: "Reuses one execution thread and one read-only review thread within the same AGY conversation to keep Codex prompt cache hit rate above 90%.",
+    reuseThreadDisabledHint: "Starts a brand-new Codex thread for every request for strict context isolation, at the cost of cold-start prompt caching.",
+    ephemeralDisabled: "Disabled (default, persist Codex sessions)",
+    ephemeralEnabled: "Enabled (ephemeral, omit from Codex Desktop)",
+    ephemeralDisabledHint: "Persists bridge threads to ~/.codex/sessions so cross-process thread reuse, CC Switch, and Codex Desktop can all inspect them.",
+    ephemeralEnabledHint: "Skips writing ~/.codex/sessions to keep Codex Desktop clean; AgyToolkit still records full Codex usage via the bridge ledger.",
+    ephemeralReuseConflictHint: "Note: With Ephemeral enabled, cross-process execution tasks cannot resume prior threads from disk (only in-connection reviews can reuse). Disable Ephemeral for full execution reuse.",
+    usageLine: (total: string, hitRate: string, calls: number) =>
+      `${total} tokens · ${hitRate}% cache hit · ${calls} calls`,
     save: "Save changes",
     saved: "Collaboration settings saved",
     reload: "Reload",
@@ -464,6 +554,8 @@ const en: Messages = {
     fields: {
       executionSandbox: "Codex execution sandbox",
       executionNetworkAccess: "Workspace sandbox network",
+      reuseThread: "Reuse Codex thread per conversation",
+      ephemeralThreads: "Ephemeral bridge threads",
       defaultModel: "Default model",
       defaultPlanEffort: "Plan reasoning effort",
       apiBaseUrl: "API Base URL",
@@ -528,12 +620,35 @@ const en: Messages = {
   usage: {
     title: "Local Usage Statistics",
     descPrefix: "Parses local ",
+    descSources: (source: UsageSourceFilter): string => {
+      switch (source) {
+        case "agy":
+          return "AGY DBs";
+        case "codex":
+          return "Codex sessions & bridge logs";
+        case "codex_session":
+          return "Codex session logs";
+        case "codex_bridge":
+          return "Codex bridge logs";
+        default:
+          return "AGY DBs + Codex sessions & bridge logs";
+      }
+    },
     descSuffix:
       " in read-only mode without network probing; costs are estimated from local reference prices",
     rangeToday: "Today",
+    range24h: "Last 24 Hours",
     range7d: "Last 7 Days",
     range30d: "Last 30 Days",
     rangeAll: "All Time",
+    sourceAll: "All Sources",
+    sourceAgy: "Antigravity",
+    sourceCodex: "Codex All",
+    sourceCodexSession: "Codex Session",
+    sourceCodexBridge: "Codex Bridge",
+    badgeAgy: "AGY Session",
+    badgeCodexSession: "Codex Session",
+    badgeCodexBridge: "Codex Bridge",
     allModels: "All Models",
     priceTable: "Pricing",
     autoRefresh: "Auto",
@@ -545,6 +660,25 @@ const en: Messages = {
     pricesSaved: "Model prices saved. Recalculating costs...",
     kpiCost: "Est. API Cost",
     kpiScannedDbs: (n: number) => `Scanned ${n} local conversation DBs`,
+    kpiScannedSources: (
+      source: UsageSourceFilter,
+      agy: number,
+      codex: number,
+      bridge: number
+    ): string => {
+      switch (source) {
+        case "agy":
+          return `AGY ${agy} DBs`;
+        case "codex":
+          return `Codex ${codex} sessions · Bridge ${bridge} rows`;
+        case "codex_session":
+          return `Codex ${codex} sessions`;
+        case "codex_bridge":
+          return `Codex Bridge ${bridge} rows`;
+        default:
+          return `AGY ${agy} DBs · Codex ${codex} sessions · Bridge ${bridge} rows`;
+      }
+    },
     kpiCalls: "Total Requests",
     kpiModels: (n: number) => `Across ${n} models`,
     kpiTokens: "Total Tokens",
@@ -563,7 +697,7 @@ const en: Messages = {
     colCost: "Est. API Cost",
     colInput: "New Input",
     colOutput: "Output",
-    colCacheRead: "Cache Hit",
+    colCacheRate: "Cache Hit Rate",
     colSpeed: "Speed",
     colTtft: "TTFT",
     timeUncertain: "Time unconfirmed",
@@ -711,6 +845,27 @@ const en: Messages = {
     proxyRestartedWithProxy: (url: string) =>
       `Saved & restarted AGY (No-TUN proxy: ${url})`,
     proxyRestartedDirect: "Saved & safely restarted AGY (direct mode)",
+    christmasTitle: "Christmas Optical Theme & Effects (Christmas Prism)",
+    christmasDesc:
+      "Injects optical prism glass, damped-spring motion, multi-depth snowfall, composer snowdrift & frost crystals, a 512K snow-globe context vial, and a Home telemetry card into Antigravity; toggle off to restore losslessly",
+    christmasCardTitle: "Christmas Theme Customization",
+    christmasApplyBtn: "Save & Sync Theme",
+    christmasPresetLabel: "Optical Palette Preset",
+    christmasPresetAurora: "Aurora Pine",
+    christmasPresetFireside: "Fireside Gold",
+    christmasPresetFrost: "Minimal Frost",
+    christmasSnowLabel: "Snowfall Density",
+    christmasSnowOff: "Off",
+    christmasSnowLight: "Light",
+    christmasSnowNormal: "Normal",
+    christmasSnowHeavy: "Heavy",
+    christmasModulesLabel: "Effect Modules",
+    christmasOpticalLabel: "Optical Prism Glass + Damped Springs",
+    christmasFairyLightsLabel: "Composer Snowdrift & Frost",
+    christmasVialLabel: "512K Snow-Globe Context Vial",
+    christmasHomeLabel: "Home Christmas Telemetry Card",
+    christmasPreviewHint:
+      "Tip: The 512K snow vial integrates directly into the bottom metrics capsule, and the empty Home screen displays your activity heatmap and top models.",
     openAppsTitle: 'Context Menu "Open With" Apps (Auto-Detected + Custom)',
     redetectBtn: "Re-detect",
     removeBtn: "Remove",
@@ -724,6 +879,8 @@ const en: Messages = {
     countdownSecLabel: "Cancellable Countdown (sec)",
     countdownSecHint: "Custom range: 1 ~ 60 sec (default 5s)",
     maxRetriesLabel: "Max Retries per Task",
+    handoffTitle: "Continue in a new chat if retries fail",
+    handoffDesc: "Open one chat in the project, verify its workspace and continue from the original transcript.",
     maxRetriesHint: "Custom range: 1 ~ 20 times (default 2)",
     savedPendingAgy: "Settings saved (will apply automatically once Antigravity starts)",
     savedAndSynced: "Enhancement settings saved and synced to Antigravity",

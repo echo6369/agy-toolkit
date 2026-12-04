@@ -17,9 +17,13 @@ export interface ModelPrice {
   cacheWritePerMillion: number;
 }
 
+export type UsageSource = "agy" | "codex_session" | "codex_bridge" | string;
+export type UsageSourceFilter = "ALL" | "agy" | "codex" | "codex_session" | "codex_bridge";
+
 export interface UsageCallRecord {
   id: string;
   conversationId: string;
+  source?: UsageSource;
   workspace: string;
   timestamp: number;
   timeText: string;
@@ -57,6 +61,8 @@ export interface UsageDashboard {
   records: UsageCallRecord[];
   lastUpdated: string;
   scannedDbCount: number;
+  scannedCodexSessionCount?: number;
+  scannedBridgeUsageCount?: number;
 }
 
 export interface CustomOpenApp {
@@ -86,6 +92,8 @@ export interface ProxyDiagnostic {
 }
 
 export type CodexReviewEntry = "auto" | "show" | "hide";
+export type ChristmasThemePreset = "aurora" | "fireside" | "frost";
+export type ChristmasSnowIntensity = "off" | "light" | "normal" | "heavy";
 
 export interface EnhancementConfig {
   codexReviewEntry: CodexReviewEntry;
@@ -93,6 +101,7 @@ export interface EnhancementConfig {
   translateThoughtZh: boolean;
   showMetricsBar: boolean;
   watchdogEnabled: boolean;
+  watchdogNewChat: boolean;
   watchdogIdleSec: number;
   watchdogCountdownSec: number;
   watchdogMaxRetriesPerTask: number;
@@ -105,6 +114,13 @@ export interface EnhancementConfig {
   proxyMode: string;
   proxyUrl: string;
   proxyDisableQuic: boolean;
+  christmasThemeEnabled: boolean;
+  christmasThemePreset: ChristmasThemePreset;
+  christmasSnowIntensity: ChristmasSnowIntensity;
+  christmasOpticalPrism: boolean;
+  christmasFairyLights: boolean;
+  christmasContextVial: boolean;
+  christmasHomeDashboard: boolean;
 }
 
 export interface SystemStatus {
@@ -154,6 +170,8 @@ export interface CodexDiagnostic {
 export interface CodexConfigValues {
   executionSandbox?: "workspace-write" | "danger-full-access";
   executionNetworkAccess?: boolean;
+  reuseThread?: boolean;
+  ephemeralThreads?: boolean;
   defaultModel?: string;
   apiBaseUrl?: string;
   defaultExecutionEffort?: string;
@@ -198,6 +216,18 @@ export interface CodexConfigWrite {
 
 export type CodexCategory = "APPROVE" | "WARN" | "BLOCK" | "FAILED" | "CANCELLED" | "EXECUTED" | "OTHER";
 
+export interface CodexHistoryUsage {
+  calls: number;
+  inputTokens: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+}
+
 export interface CodexHistoryEntry {
   timestamp: string;
   jobId: string;
@@ -211,6 +241,7 @@ export interface CodexHistoryEntry {
   durationMs: number | null;
   summary: string | null;
   error: string | null;
+  usage?: CodexHistoryUsage | null;
 }
 
 export interface CodexHistorySnapshot {

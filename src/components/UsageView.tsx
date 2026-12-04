@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, Settings2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { ModelPrice, UsageDashboard } from "../types";
+import type { ModelPrice, UsageCallRecord, UsageDashboard, UsageSourceFilter } from "../types";
 
 const AUTO_REFRESH_ENABLED_KEY = "agy_toolkit_usage_auto_refresh";
 const AUTO_REFRESH_INTERVAL_KEY = "agy_toolkit_usage_auto_refresh_sec";
@@ -36,6 +36,13 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
+/** 计算单次请求的缓存命中率（%），口径与后端 usage.rs 保持一致 */
+function calcCacheHitRate(r: UsageCallRecord): number | null {
+  const denom = r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens;
+  if (denom <= 0) return null;
+  return (r.cacheReadTokens / denom) * 100;
+}
+
 export function UsageView({
   notify,
   active = true,
@@ -45,6 +52,7 @@ export function UsageView({
 }) {
   const { t } = useI18n();
   const [range, setRange] = useState("today");
+  const [sourceFilter, setSourceFilter] = useState<UsageSourceFilter>("ALL");
   const [modelFilter, setModelFilter] = useState("ALL");
   const [data, setData] = useState<UsageDashboard | null>(null);
   const [loading, setLoading] = useState(false);
@@ -70,6 +78,7 @@ export function UsageView({
     async (
       r = range,
       mf = modelFilter,
+      sf: UsageSourceFilter = sourceFilter,
       options?: { silent?: boolean }
     ) => {
       const silent = options?.silent ?? false;
@@ -80,7 +89,11 @@ export function UsageView({
       inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        const res = await api.getUsageDashboard(r, mf === "ALL" ? null : mf);
+        const res = await api.getUsageDashboard(
+          r,
+          mf === "ALL" ? null : mf,
+          sf === "ALL" ? null : sf
+        );
         if (seq === requestSeqRef.current) {
           setData(res);
         }
@@ -95,12 +108,12 @@ export function UsageView({
         }
       }
     },
-    [range, modelFilter]
+    [range, modelFilter, sourceFilter]
   );
 
   useEffect(() => {
-    load(range, modelFilter);
-  }, [load, range, modelFilter]);
+    load(range, modelFilter, sourceFilter);
+  }, [load, range, modelFilter, sourceFilter]);
 
   // 持久化自动刷新偏好
   useEffect(() => {
@@ -121,7 +134,7 @@ export function UsageView({
 
     const triggerSilentRefresh = () => {
       if (document.visibilityState !== "visible") return;
-      void load(range, modelFilter, { silent: true });
+      void load(range, modelFilter, sourceFilter, { silent: true });
     };
 
     const timer = window.setInterval(
@@ -140,22 +153,35 @@ export function UsageView({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [autoRefresh, active, refreshIntervalSec, range, modelFilter, load]);
+  }, [autoRefresh, active, refreshIntervalSec, range, modelFilter, sourceFilter, load]);
 
   // 从其他 Tab 切回「用量统计」时，若开启自动刷新则立即静默同步一次
   useEffect(() => {
     const wasActive = prevActiveRef.current;
     prevActiveRef.current = active;
     if (!wasActive && active && autoRefresh) {
-      void load(range, modelFilter, { silent: true });
+      void load(range, modelFilter, sourceFilter, { silent: true });
     }
-  }, [active, autoRefresh, range, modelFilter, load]);
+  }, [active, autoRefresh, range, modelFilter, sourceFilter, load]);
 
   const handleToggleAutoRefresh = () => {
     const next = !autoRefresh;
     setAutoRefresh(next);
     if (next) {
-      void load(range, modelFilter, { silent: true });
+      void load(range, modelFilter, sourceFilter, { silent: true });
+    }
+  };
+
+  const renderSourceBadge = (r: UsageCallRecord) => {
+    switch (r.source) {
+      case "codex_session":
+        return <span className="pill pill-green">{t.usage.badgeCodexSession}</span>;
+      case "codex_bridge":
+        return <span className="pill pill-purple">{t.usage.badgeCodexBridge}</span>;
+      case "agy":
+        return <span className="pill pill-blue">{t.usage.badgeAgy}</span>;
+      default:
+        return <span className="pill pill-blue">{r.workspace}</span>;
     }
   };
 
@@ -180,36 +206,66 @@ export function UsageView({
     }
   };
 
+  useEffect(() => {
+    if (!showPrices) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowPrices(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showPrices]);
+
   const maxHourly = Math.max(
     1,
     ...(data?.hourly.map((b) => b.totalTokens) ?? [1])
   );
+  const descSourcesText = t.usage.descSources(sourceFilter);
 
   return (
     <>
-      <div className="page-header">
+      <div className="page-header usage-page-header">
         <div>
           <div className="page-title">{t.usage.title}</div>
-          <div className="page-desc">
+          <div
+            className="page-desc"
+            title={`${t.usage.descPrefix}${descSourcesText}${t.usage.descSuffix}`}
+          >
             {t.usage.descPrefix}
-            <span className="mono">conversations/*.db</span>
+            <span className="mono">{descSourcesText}</span>
             {t.usage.descSuffix}
           </div>
         </div>
-        <div className="toolbar">
+        <div className="toolbar usage-toolbar">
           <select
             className="select"
             value={range}
             onChange={(e) => setRange(e.target.value)}
           >
             <option value="today">{t.usage.rangeToday}</option>
+            <option value="24h">{t.usage.range24h}</option>
             <option value="7d">{t.usage.range7d}</option>
             <option value="30d">{t.usage.range30d}</option>
             <option value="all">{t.usage.rangeAll}</option>
           </select>
 
           <select
-            className="select"
+            className="select usage-select-source"
+            value={sourceFilter}
+            onChange={(e) => {
+              const next = e.target.value as UsageSourceFilter;
+              setSourceFilter(next);
+              setModelFilter("ALL");
+            }}
+          >
+            <option value="ALL">{t.usage.sourceAll}</option>
+            <option value="agy">{t.usage.sourceAgy}</option>
+            <option value="codex">{t.usage.sourceCodex}</option>
+            <option value="codex_session">{t.usage.sourceCodexSession}</option>
+            <option value="codex_bridge">{t.usage.sourceCodexBridge}</option>
+          </select>
+
+          <select
+            className="select usage-select-model"
             value={modelFilter}
             onChange={(e) => setModelFilter(e.target.value)}
           >
@@ -272,7 +328,12 @@ export function UsageView({
             ${(data?.totalCostUsd ?? 0).toFixed(2)}
           </div>
           <div className="kpi-sub">
-            {t.usage.kpiScannedDbs(data?.scannedDbCount ?? 0)}
+            {t.usage.kpiScannedSources(
+              sourceFilter,
+              data?.scannedDbCount ?? 0,
+              data?.scannedCodexSessionCount ?? 0,
+              data?.scannedBridgeUsageCount ?? 0
+            )}
           </div>
         </div>
         <div className="kpi-card">
@@ -381,7 +442,7 @@ export function UsageView({
                 <th>{t.usage.colCost}</th>
                 <th>{t.usage.colInput}</th>
                 <th>{t.usage.colOutput}</th>
-                <th>{t.usage.colCacheRead}</th>
+                <th>{t.usage.colCacheRate}</th>
                 <th>{t.usage.colSpeed}</th>
                 <th>{t.usage.colTtft}</th>
               </tr>
@@ -401,149 +462,166 @@ export function UsageView({
                   </td>
                 </tr>
               ) : (
-                (data?.records ?? []).map((r) => (
-                  <tr key={r.id}>
-                    <td className="mono">
-                      {r.timeUncertain ? (
-                        <span className="pill pill-amber">{t.usage.timeUncertain}</span>
-                      ) : (
-                        r.timeText
-                      )}
-                    </td>
-                    <td>
-                      <span className="pill pill-blue">{r.workspace}</span>
-                    </td>
-                    <td className="mono">{r.model}</td>
-                    <td className="mono">${r.costUsd.toFixed(4)}</td>
-                    <td className="mono">{r.inputTokens.toLocaleString()}</td>
-                    <td className="mono">{r.outputTokens.toLocaleString()}</td>
-                    <td className="mono">{formatTokens(r.cacheReadTokens)}</td>
-                    <td className="mono" style={{ color: "var(--muted)" }}>
-                      {r.tps ? `≈${Math.round(r.tps)} tok/s` : "—"}
-                    </td>
-                    <td className="mono" style={{ color: "var(--muted)" }}>
-                      {r.ttftSec !== null ? `≈${r.ttftSec.toFixed(1)}s` : "—"}
-                    </td>
-                  </tr>
-                ))
+                (data?.records ?? []).map((r) => {
+                  const cacheHitRate = calcCacheHitRate(r);
+                  return (
+                    <tr key={r.id}>
+                      <td className="mono">
+                        {r.timeUncertain ? (
+                          <span className="pill pill-amber">{t.usage.timeUncertain}</span>
+                        ) : (
+                          r.timeText
+                        )}
+                      </td>
+                      <td>{renderSourceBadge(r)}</td>
+                      <td className="mono">{r.model}</td>
+                      <td className="mono">${r.costUsd.toFixed(4)}</td>
+                      <td className="mono">{r.inputTokens.toLocaleString()}</td>
+                      <td className="mono">{r.outputTokens.toLocaleString()}</td>
+                      <td
+                        className="mono"
+                        title={t.usage.kpiCacheDetail(
+                          formatTokens(r.cacheReadTokens),
+                          formatTokens(r.cacheWriteTokens)
+                        )}
+                      >
+                        {cacheHitRate !== null ? `${cacheHitRate.toFixed(1)}%` : "—"}
+                      </td>
+                      <td className="mono" style={{ color: "var(--muted)" }}>
+                        {r.tps ? `≈${Math.round(r.tps)} tok/s` : "—"}
+                      </td>
+                      <td className="mono" style={{ color: "var(--muted)" }}>
+                        {r.ttftSec !== null ? `≈${r.ttftSec.toFixed(1)}s` : "—"}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </div>
 
-      {/* 本地单价表编辑区 */}
+      {/* 本地单价表弹窗 */}
       {showPrices && (
-        <div className="card">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              marginBottom: 12,
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ fontWeight: 600 }}>{t.usage.priceModalTitle}</div>
-            <div className="toolbar">
-              <button className="btn" onClick={() => setShowPrices(false)}>
-                {t.usage.cancel}
-              </button>
-              <button className="btn btn-primary" onClick={handleSavePrices}>
-                {t.usage.saveAndRecalc}
-              </button>
-            </div>
-          </div>
-          <div style={{ display: "grid", gap: 8 }}>
-            {Object.entries(prices).map(([modelKey, p]) => (
-              <div
-                key={modelKey}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "160px repeat(4, 1fr)",
-                  gap: 8,
-                  alignItems: "center",
-                }}
-              >
-                <span className="mono">{modelKey}</span>
-                <label style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {t.usage.priceInput}
-                  <input
-                    className="input"
-                    type="number"
-                    step="0.01"
-                    style={{ width: "100%", marginTop: 2 }}
-                    value={p.inputPerMillion}
-                    onChange={(e) =>
-                      setPrices({
-                        ...prices,
-                        [modelKey]: {
-                          ...p,
-                          inputPerMillion: Number(e.target.value) || 0,
-                        },
-                      })
-                    }
-                  />
-                </label>
-                <label style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {t.usage.priceOutput}
-                  <input
-                    className="input"
-                    type="number"
-                    step="0.01"
-                    style={{ width: "100%", marginTop: 2 }}
-                    value={p.outputPerMillion}
-                    onChange={(e) =>
-                      setPrices({
-                        ...prices,
-                        [modelKey]: {
-                          ...p,
-                          outputPerMillion: Number(e.target.value) || 0,
-                        },
-                      })
-                    }
-                  />
-                </label>
-                <label style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {t.usage.priceCacheRead}
-                  <input
-                    className="input"
-                    type="number"
-                    step="0.01"
-                    style={{ width: "100%", marginTop: 2 }}
-                    value={p.cacheReadPerMillion}
-                    onChange={(e) =>
-                      setPrices({
-                        ...prices,
-                        [modelKey]: {
-                          ...p,
-                          cacheReadPerMillion: Number(e.target.value) || 0,
-                        },
-                      })
-                    }
-                  />
-                </label>
-                <label style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {t.usage.priceCacheWrite}
-                  <input
-                    className="input"
-                    type="number"
-                    step="0.01"
-                    style={{ width: "100%", marginTop: 2 }}
-                    value={p.cacheWritePerMillion ?? 0}
-                    onChange={(e) =>
-                      setPrices({
-                        ...prices,
-                        [modelKey]: {
-                          ...p,
-                          cacheWritePerMillion: Number(e.target.value) || 0,
-                        },
-                      })
-                    }
-                  />
-                </label>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.usage.priceModalTitle}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowPrices(false);
+          }}
+        >
+          <div className="modal-panel">
+            <div className="modal-header">
+              <div style={{ fontWeight: 600 }}>{t.usage.priceModalTitle}</div>
+              <div className="toolbar">
+                <button className="btn" onClick={() => setShowPrices(false)}>
+                  {t.usage.cancel}
+                </button>
+                <button className="btn btn-primary" onClick={handleSavePrices}>
+                  {t.usage.saveAndRecalc}
+                </button>
               </div>
-            ))}
+            </div>
+            <div className="modal-body">
+              {Object.entries(prices)
+                .sort(([a], [b]) => {
+                  if (a === "default") return 1;
+                  if (b === "default") return -1;
+                  return a.localeCompare(b);
+                })
+                .map(([modelKey, p]) => (
+                  <div
+                    key={modelKey}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "160px repeat(4, 1fr)",
+                      gap: 8,
+                      alignItems: "center",
+                    }}
+                  >
+                    <span className="mono">{modelKey}</span>
+                    <label style={{ fontSize: 12, color: "var(--muted)" }}>
+                      {t.usage.priceInput}
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.01"
+                        style={{ width: "100%", marginTop: 2 }}
+                        value={p.inputPerMillion}
+                        onChange={(e) =>
+                          setPrices({
+                            ...prices,
+                            [modelKey]: {
+                              ...p,
+                              inputPerMillion: Number(e.target.value) || 0,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label style={{ fontSize: 12, color: "var(--muted)" }}>
+                      {t.usage.priceOutput}
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.01"
+                        style={{ width: "100%", marginTop: 2 }}
+                        value={p.outputPerMillion}
+                        onChange={(e) =>
+                          setPrices({
+                            ...prices,
+                            [modelKey]: {
+                              ...p,
+                              outputPerMillion: Number(e.target.value) || 0,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label style={{ fontSize: 12, color: "var(--muted)" }}>
+                      {t.usage.priceCacheRead}
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.01"
+                        style={{ width: "100%", marginTop: 2 }}
+                        value={p.cacheReadPerMillion}
+                        onChange={(e) =>
+                          setPrices({
+                            ...prices,
+                            [modelKey]: {
+                              ...p,
+                              cacheReadPerMillion: Number(e.target.value) || 0,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label style={{ fontSize: 12, color: "var(--muted)" }}>
+                      {t.usage.priceCacheWrite}
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.01"
+                        style={{ width: "100%", marginTop: 2 }}
+                        value={p.cacheWritePerMillion ?? 0}
+                        onChange={(e) =>
+                          setPrices({
+                            ...prices,
+                            [modelKey]: {
+                              ...p,
+                              cacheWritePerMillion: Number(e.target.value) || 0,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                ))}
+            </div>
           </div>
         </div>
       )}

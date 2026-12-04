@@ -13,6 +13,8 @@ import {
   RotateCcw,
   Save,
   ShieldAlert,
+  Snowflake,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
@@ -22,6 +24,8 @@ import {
   useI18n,
 } from "../i18n";
 import type {
+  ChristmasSnowIntensity,
+  ChristmasThemePreset,
   CodexReviewEntry,
   CustomOpenApp,
   DetectedOpenApp,
@@ -162,6 +166,13 @@ export function EnhancementsView({
       proxyMode: savedConfig.proxyMode || "auto",
       proxyUrl: savedConfig.proxyUrl ?? "",
       proxyDisableQuic: savedConfig.proxyDisableQuic ?? true,
+      christmasThemeEnabled: savedConfig.christmasThemeEnabled ?? false,
+      christmasThemePreset: savedConfig.christmasThemePreset || "aurora",
+      christmasSnowIntensity: savedConfig.christmasSnowIntensity || "normal",
+      christmasOpticalPrism: savedConfig.christmasOpticalPrism ?? true,
+      christmasFairyLights: savedConfig.christmasFairyLights ?? true,
+      christmasContextVial: savedConfig.christmasContextVial ?? true,
+      christmasHomeDashboard: savedConfig.christmasHomeDashboard ?? true,
     };
     setCfg(normalized);
     setIdleSecInput(String(normalized.watchdogIdleSec));
@@ -176,9 +187,9 @@ export function EnhancementsView({
     setCfg((current) => current && { ...current, watchdogEnabled });
   }, [watchdogEnabled]);
 
-  const handleSave = async (overrideCfg?: EnhancementConfig) => {
+  const handleSave = async (overrideCfg?: EnhancementConfig): Promise<boolean> => {
     const base = overrideCfg || cfg;
-    if (!base) return;
+    if (!base) return false;
     const useWatchdogInputs = !overrideCfg && base.watchdogEnabled;
     const idleSec = useWatchdogInputs
       ? clampInt(idleSecInput, 10, 3600, base.watchdogIdleSec || 120)
@@ -205,8 +216,11 @@ export function EnhancementsView({
       const msg = await api.saveEnhancementConfig(target);
       notify(localizeBackendSyncMsg(msg, locale));
       loadDetectedApps();
+      return true;
     } catch (e) {
+      setCfg((current) => current === target ? base : current);
       notify(String(e), true);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -230,11 +244,13 @@ export function EnhancementsView({
       ...cfg,
       customOpenApps: [...(cfg.customOpenApps || []), item],
     };
-    setCfg(next);
+    if (!(await handleSave(next))) {
+      setCfg((current) => current && { ...current, customOpenApps: cfg.customOpenApps });
+      return;
+    }
     setNewAppName("");
     setNewAppPath("");
     setNewAppArgs("");
-    await handleSave(next);
   };
 
   const handleRemoveCustomApp = async (id: string) => {
@@ -243,8 +259,9 @@ export function EnhancementsView({
       ...cfg,
       customOpenApps: (cfg.customOpenApps || []).filter((a) => a.id !== id),
     };
-    setCfg(next);
-    await handleSave(next);
+    if (!(await handleSave(next))) {
+      setCfg((current) => current && { ...current, customOpenApps: cfg.customOpenApps });
+    }
   };
 
   const handleApplyNow = async () => {
@@ -260,13 +277,11 @@ export function EnhancementsView({
     if (!cfg) return;
     setRestartingProxy(true);
     try {
-      await handleSave();
-      const diag = cfg.proxyEnabled
-        ? await inspectProxy(cfg.proxyMode, cfg.proxyUrl, false)
-        : null;
-      await api.restartCurrentAgy();
-      if (cfg.proxyEnabled && diag?.resolvedProxyUrl) {
-        notify(t.enhancements.proxyRestartedWithProxy(diag.resolvedProxyUrl));
+      const saved = await handleSave();
+      if (!saved) return;
+      const { appliedProxyUrl } = await api.restartCurrentAgy();
+      if (appliedProxyUrl) {
+        notify(t.enhancements.proxyRestartedWithProxy(appliedProxyUrl));
       } else {
         notify(t.enhancements.proxyRestartedDirect);
       }
@@ -397,7 +412,174 @@ export function EnhancementsView({
           stateOffLabel={t.enhancements.stateOff}
           onChange={(v) => setCfg({ ...cfg, proxyEnabled: v })}
         />
+
+        <ToggleRow
+          icon={<Snowflake size={17} />}
+          title={t.enhancements.christmasTitle}
+          desc={t.enhancements.christmasDesc}
+          checked={cfg.christmasThemeEnabled}
+          stateOnLabel={t.enhancements.stateOn}
+          stateOffLabel={t.enhancements.stateOff}
+          onChange={(v) => {
+            const next = { ...cfg, christmasThemeEnabled: v };
+            setCfg(next);
+            void handleSave(next);
+          }}
+        />
       </div>
+
+      {/* 圣诞光学主题特效定制面板 */}
+      {cfg.christmasThemeEnabled && (
+        <div className="card xmas-config-card">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+              <Sparkles size={15} />
+              {t.enhancements.christmasCardTitle}
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={saving}
+              onClick={() => handleSave()}
+            >
+              <Save size={12} /> {t.enhancements.christmasApplyBtn}
+            </button>
+          </div>
+
+          <div className="xmas-control-grid">
+            <div className="xmas-control-row">
+              <div className="xmas-control-label">{t.enhancements.christmasPresetLabel}</div>
+              <div className="toolbar">
+                {(
+                  [
+                    {
+                      id: "aurora",
+                      label: t.enhancements.christmasPresetAurora,
+                      swatch: "#34d399",
+                    },
+                    {
+                      id: "fireside",
+                      label: t.enhancements.christmasPresetFireside,
+                      swatch: "#fb7185",
+                    },
+                    {
+                      id: "frost",
+                      label: t.enhancements.christmasPresetFrost,
+                      swatch: "#7dd3fc",
+                    },
+                  ] as { id: ChristmasThemePreset; label: string; swatch: string }[]
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`preset-chip ${cfg.christmasThemePreset === preset.id ? "active" : ""}`}
+                    style={{ padding: "5px 11px", fontSize: 12 }}
+                    onClick={() => {
+                      const next = { ...cfg, christmasThemePreset: preset.id };
+                      setCfg(next);
+                      void handleSave(next);
+                    }}
+                  >
+                    <span className="xmas-swatch" style={{ background: preset.swatch }} />
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="xmas-control-row">
+              <div className="xmas-control-label">{t.enhancements.christmasSnowLabel}</div>
+              <div className="toolbar">
+                {(
+                  [
+                    { id: "off", label: t.enhancements.christmasSnowOff },
+                    { id: "light", label: t.enhancements.christmasSnowLight },
+                    { id: "normal", label: t.enhancements.christmasSnowNormal },
+                    { id: "heavy", label: t.enhancements.christmasSnowHeavy },
+                  ] as { id: ChristmasSnowIntensity; label: string }[]
+                ).map((lvl) => (
+                  <button
+                    key={lvl.id}
+                    type="button"
+                    className={`preset-chip ${cfg.christmasSnowIntensity === lvl.id ? "active" : ""}`}
+                    style={{ padding: "5px 11px", fontSize: 12 }}
+                    onClick={() => {
+                      const next = { ...cfg, christmasSnowIntensity: lvl.id };
+                      setCfg(next);
+                      void handleSave(next);
+                    }}
+                  >
+                    {lvl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="xmas-control-row">
+              <div className="xmas-control-label">{t.enhancements.christmasModulesLabel}</div>
+              <div className="xmas-module-toggles">
+                <button
+                  type="button"
+                  className={`xmas-module-chip ${cfg.christmasOpticalPrism ? "active" : ""}`}
+                  onClick={() => {
+                    const next = { ...cfg, christmasOpticalPrism: !cfg.christmasOpticalPrism };
+                    setCfg(next);
+                    void handleSave(next);
+                  }}
+                >
+                  {cfg.christmasOpticalPrism ? "✓" : "+"} {t.enhancements.christmasOpticalLabel}
+                </button>
+                <button
+                  type="button"
+                  className={`xmas-module-chip ${cfg.christmasFairyLights ? "active" : ""}`}
+                  onClick={() => {
+                    const next = { ...cfg, christmasFairyLights: !cfg.christmasFairyLights };
+                    setCfg(next);
+                    void handleSave(next);
+                  }}
+                >
+                  {cfg.christmasFairyLights ? "✓" : "+"} {t.enhancements.christmasFairyLightsLabel}
+                </button>
+                <button
+                  type="button"
+                  className={`xmas-module-chip ${cfg.christmasContextVial ? "active" : ""}`}
+                  onClick={() => {
+                    const next = { ...cfg, christmasContextVial: !cfg.christmasContextVial };
+                    setCfg(next);
+                    void handleSave(next);
+                  }}
+                >
+                  {cfg.christmasContextVial ? "✓" : "+"} {t.enhancements.christmasVialLabel}
+                </button>
+                <button
+                  type="button"
+                  className={`xmas-module-chip ${cfg.christmasHomeDashboard ? "active" : ""}`}
+                  onClick={() => {
+                    const next = { ...cfg, christmasHomeDashboard: !cfg.christmasHomeDashboard };
+                    setCfg(next);
+                    void handleSave(next);
+                  }}
+                >
+                  {cfg.christmasHomeDashboard ? "✓" : "+"} {t.enhancements.christmasHomeLabel}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>
+            {t.enhancements.christmasPreviewHint}
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <div className="status-row">
@@ -690,6 +872,7 @@ export function EnhancementsView({
                   className="btn"
                   style={{ padding: "3px 7px", fontSize: 11, flexShrink: 0 }}
                   onClick={() => handleRemoveCustomApp(app.id)}
+                  disabled={saving}
                 >
                   <Trash2 size={12} /> {t.enhancements.removeBtn}
                 </button>
@@ -861,6 +1044,15 @@ export function EnhancementsView({
             </div>
           </div>
         </div>
+        <ToggleRow
+          icon={<MessageSquareText size={17} />}
+          title={t.enhancements.handoffTitle}
+          desc={t.enhancements.handoffDesc}
+          checked={cfg.watchdogNewChat}
+          stateOnLabel={t.enhancements.stateOn}
+          stateOffLabel={t.enhancements.stateOff}
+          onChange={(v) => setCfg({ ...cfg, watchdogNewChat: v })}
+        />
       </div>}
     </>
   );

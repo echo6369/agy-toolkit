@@ -37,8 +37,16 @@ export const api = {
   switchAccount: (id: string) => invoke<AccountProfile>("switch_account", { id }),
   deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
 
-  getUsageDashboard: (range: string, modelFilter: string | null) =>
-    invoke<UsageDashboard>("get_usage_dashboard", { range, modelFilter }),
+  getUsageDashboard: (
+    range: string,
+    modelFilter: string | null,
+    sourceFilter: string | null = null
+  ) =>
+    invoke<UsageDashboard>("get_usage_dashboard", {
+      range,
+      modelFilter,
+      sourceFilter,
+    }),
   getModelPrices: () => invoke<Record<string, ModelPrice>>("get_model_prices"),
   saveModelPrices: (prices: Record<string, ModelPrice>) =>
     invoke<void>("save_model_prices", { prices }),
@@ -65,5 +73,5 @@ export const api = {
   runCodexReviewHealth: () =>
     invoke<CodexHealthReport>("run_codex_review_health"),
   getSystemStatus: () => invoke<SystemStatus>("get_system_status"),
-  restartCurrentAgy: () => invoke<string>("restart_current_agy"),
+  restartCurrentAgy: () => invoke<{ appliedProxyUrl: string | null }>("restart_current_agy"),
 };

@@ -83,6 +83,34 @@ pub fn default_model_prices() -> HashMap<String, ModelPrice> {
             cache_write_per_million: 18.75,
         },
     );
+    // OpenAI / Codex 本地参考单价（美元 / 1M tokens，按标准单价直算，用户可在单价表随时修改）
+    for (key, inp, out, cr) in [
+        ("gpt-6.2-astra", 8.00, 40.00, 0.40),
+        ("gpt-6.2-sol", 2.00, 10.00, 0.10),
+        ("gpt-6.1-sol", 2.00, 10.00, 0.10),
+        ("gpt-6.1-terra", 1.00, 5.00, 0.05),
+        ("gpt-6-astra", 10.00, 50.00, 1.00),
+        ("gpt-6-sol", 2.00, 10.00, 0.20),
+        ("gpt-5.6-sol", 4.00, 20.00, 0.40),
+        ("gpt-5.5", 5.00, 30.00, 0.50),
+        ("gpt-5.4", 2.50, 15.00, 0.25),
+        ("gpt-5.3-codex", 1.75, 14.00, 0.175),
+        ("gpt-5.2-codex", 1.75, 14.00, 0.175),
+        ("gpt-5-codex", 1.25, 10.00, 0.125),
+        ("gpt-5", 1.25, 10.00, 0.125),
+        ("o3", 2.00, 8.00, 0.50),
+        ("o4-mini", 1.10, 4.40, 0.275),
+    ] {
+        m.insert(
+            key.to_string(),
+            ModelPrice {
+                input_per_million: inp,
+                output_per_million: out,
+                cache_read_per_million: cr,
+                cache_write_per_million: 0.0,
+            },
+        );
+    }
     m.insert(
         "default".to_string(),
         ModelPrice {
@@ -113,7 +141,21 @@ fn is_legacy_neon_default(p: &ModelPrice) -> bool {
         && (approx_eq(p.cache_write_per_million, 2.50) || approx_eq(p.cache_write_per_million, 0.0))
 }
 
-/// 仅对仍停留在旧内置默认值的 Neon 条目做无感迁移，严格保留用户手动设置的价格
+fn is_legacy_gpt62_sol_default(p: &ModelPrice) -> bool {
+    approx_eq(p.input_per_million, 1.75)
+        && approx_eq(p.output_per_million, 14.00)
+        && approx_eq(p.cache_read_per_million, 0.175)
+        && approx_eq(p.cache_write_per_million, 0.0)
+}
+
+fn is_legacy_gpt62_astra_default(p: &ModelPrice) -> bool {
+    approx_eq(p.input_per_million, 2.50)
+        && approx_eq(p.output_per_million, 15.00)
+        && approx_eq(p.cache_read_per_million, 0.25)
+        && approx_eq(p.cache_write_per_million, 0.0)
+}
+
+/// 仅对仍停留在旧内置默认值的条目做无感迁移，严格保留用户手动设置的价格
 pub fn migrate_legacy_builtin_prices(prices: &mut HashMap<String, ModelPrice>) -> bool {
     if prices.is_empty() {
         *prices = default_model_prices();
@@ -146,6 +188,50 @@ pub fn migrate_legacy_builtin_prices(prices: &mut HashMap<String, ModelPrice>) -
         changed = true;
     }
 
+    // 迁移停留在旧内置占位价的 GPT-6.2 模型，严格保留用户自定义价格
+    if let Some(p) = prices.get_mut("gpt-6.2-sol") {
+        if is_legacy_gpt62_sol_default(p) {
+            if let Some(d) = defaults.get("gpt-6.2-sol") {
+                *p = d.clone();
+                changed = true;
+            }
+        }
+    }
+    if let Some(p) = prices.get_mut("gpt-6.2-astra") {
+        if is_legacy_gpt62_astra_default(p) {
+            if let Some(d) = defaults.get("gpt-6.2-astra") {
+                *p = d.clone();
+                changed = true;
+            }
+        }
+    }
+
+    // 为老配置无感补齐新增的 Codex 默认单价键，严格保留用户手动修改过的已有条目
+    for key in [
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-5.6-sol",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "gpt-5.2-codex",
+        "gpt-5-codex",
+        "gpt-5",
+        "o3",
+        "o4-mini",
+    ] {
+        if !prices.contains_key(key) {
+            if let Some(d) = defaults.get(key) {
+                prices.insert(key.to_string(), d.clone());
+                changed = true;
+            }
+        }
+    }
+
     changed
 }
 
@@ -172,20 +258,21 @@ pub fn migrate_legacy_builtin_quick_phrases(phrases: &mut Vec<String>) -> bool {
     false
 }
 
-pub fn load_state() -> AppStateData {
+pub fn load_state() -> Result<AppStateData, String> {
     let path = state_file_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut parsed) = serde_json::from_str::<AppStateData>(&raw) {
-            let mut changed = migrate_legacy_builtin_prices(&mut parsed.model_prices);
-            if migrate_legacy_builtin_quick_phrases(&mut parsed.enhancement.quick_phrases) {
-                changed = true;
-            }
-            if changed {
-                let _ = save_state(&parsed);
-            }
-            return parsed;
+    let mut state = load_state_at(&path)?;
+    let prices_changed = migrate_legacy_builtin_prices(&mut state.model_prices);
+    let phrases_changed =
+        migrate_legacy_builtin_quick_phrases(&mut state.enhancement.quick_phrases);
+    if prices_changed || phrases_changed {
+        if let Err(err) = save_state_at(&path, &state) {
+            eprintln!("自动迁移配置写回失败（不影响启动，将于下次保存重试）: {err}");
         }
     }
+    Ok(state)
+}
+
+fn default_state() -> AppStateData {
     AppStateData {
         active_account_id: None,
         accounts: Vec::new(),
@@ -196,15 +283,134 @@ pub fn load_state() -> AppStateData {
     }
 }
 
+fn read_optional(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn load_state_at(path: &std::path::Path) -> Result<AppStateData, String> {
+    let primary = read_optional(path).map_err(|e| format!("读取主配置失败: {e}"))?;
+    if let Some(bytes) = &primary {
+        match serde_json::from_slice(bytes) {
+            Ok(state) => return Ok(state),
+            Err(e) => {
+                let corrupt = path.with_extension(format!(
+                    "json.corrupt.{}.{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    uuid::Uuid::new_v4()
+                ));
+                atomic_write(&corrupt, bytes)?;
+                eprintln!("主配置损坏，已保留到 {}: {e}", corrupt.display());
+            }
+        }
+    }
+
+    let backup = path.with_extension("json.bak");
+    match read_optional(&backup).map_err(|e| format!("读取配置备份失败: {e}"))? {
+        Some(bytes) => {
+            let state = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("配置备份损坏: {e}"))?;
+            atomic_write(path, &bytes)?;
+            eprintln!("已从 {} 恢复配置", backup.display());
+            Ok(state)
+        }
+        None if primary.is_none() => Ok(default_state()),
+        None => Err("主配置损坏，找不到有效备份".to_string()),
+    }
+}
+
 pub fn save_state(state: &AppStateData) -> Result<(), String> {
-    let path = state_file_path();
-    let json = serde_json::to_string_pretty(state).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("写入配置失败: {e}"))
+    save_state_at(&state_file_path(), state)
+}
+
+fn save_state_at(path: &std::path::Path, state: &AppStateData) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("序列化配置失败: {e}"))?;
+    if let Some(previous) = read_optional(path).map_err(|e| format!("读取旧配置失败: {e}"))? {
+        if serde_json::from_slice::<AppStateData>(&previous).is_ok() {
+            atomic_write(&path.with_extension("json.bak"), &previous)?;
+        }
+    }
+    atomic_write(path, &bytes)
+}
+
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+#[cfg(windows)]
+fn replace_file(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    fs::rename(source, target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_write_keeps_previous_valid_copy_and_recovers_corruption() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut state = load_state_at(&path).unwrap();
+        state.last_watchdog_event = Some("第一次保存".into());
+        save_state_at(&path, &state).unwrap();
+        let original = fs::read(&path).unwrap();
+        state.last_watchdog_event = Some("第二次保存".into());
+        save_state_at(&path, &state).unwrap();
+        let backup = dir.join("state.json.bak");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(load_state_at(&path).unwrap().last_watchdog_event, state.last_watchdog_event);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        fs::write(&path, b"invalid").unwrap();
+        let recovered = load_state_at(&path).unwrap();
+        assert_eq!(recovered.last_watchdog_event.as_deref(), Some("第一次保存"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        let corrupt = fs::read_dir(&dir).unwrap().flatten().find(|entry| {
+            entry.file_name().to_string_lossy().starts_with("state.json.corrupt.")
+        }).unwrap();
+        assert_eq!(fs::read(corrupt.path()).unwrap(), b"invalid");
+
+        fs::write(&path, b"invalid again").unwrap();
+        fs::remove_file(backup).unwrap();
+        assert!(load_state_at(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn migrate_updates_only_legacy_builtin_neon_prices_and_preserves_manual() {
@@ -243,6 +449,44 @@ mod tests {
         assert!(approx_eq(base.input_per_million, 4.20));
         assert!(approx_eq(base.output_per_million, 18.00));
         assert!(approx_eq(base.cache_read_per_million, 0.22));
+    }
+
+    #[test]
+    fn migrate_updates_only_legacy_builtin_gpt62_prices_and_preserves_manual() {
+        let mut prices = HashMap::new();
+        // 旧内置占位默认价 -> 应迁移到 2.00 / 10.00 / 0.10 / 0.0
+        prices.insert(
+            "gpt-6.2-sol".to_string(),
+            ModelPrice {
+                input_per_million: 1.75,
+                output_per_million: 14.00,
+                cache_read_per_million: 0.175,
+                cache_write_per_million: 0.0,
+            },
+        );
+        // 用户手动设置的价格 -> 必须保留
+        prices.insert(
+            "gpt-6.2-astra".to_string(),
+            ModelPrice {
+                input_per_million: 9.50,
+                output_per_million: 45.00,
+                cache_read_per_million: 0.50,
+                cache_write_per_million: 0.0,
+            },
+        );
+
+        assert!(migrate_legacy_builtin_prices(&mut prices));
+
+        let sol = prices.get("gpt-6.2-sol").unwrap();
+        assert!(approx_eq(sol.input_per_million, 2.00));
+        assert!(approx_eq(sol.output_per_million, 10.00));
+        assert!(approx_eq(sol.cache_read_per_million, 0.10));
+        assert!(approx_eq(sol.cache_write_per_million, 0.0));
+
+        let astra = prices.get("gpt-6.2-astra").unwrap();
+        assert!(approx_eq(astra.input_per_million, 9.50));
+        assert!(approx_eq(astra.output_per_million, 45.00));
+        assert!(approx_eq(astra.cache_read_per_million, 0.50));
     }
 
     #[test]
