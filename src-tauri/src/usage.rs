@@ -1410,6 +1410,7 @@ struct CodexUsageEvent {
 
 struct CodexRollout {
     session_id: String,
+    is_bridge_origin: bool,
     events: Vec<CodexUsageEvent>,
 }
 
@@ -1462,6 +1463,7 @@ fn scan_single_codex_rollout(
         return Vec::new();
     };
     let session_id = &rollout.session_id;
+    let is_bridge_origin = rollout.is_bridge_origin;
     let mut matched_legacy = HashSet::new();
     rollout
         .events
@@ -1473,8 +1475,16 @@ fn scan_single_codex_rollout(
         .map(|event| UsageCallRecord {
             id: format!("codex:{session_id}:{}", event.line_idx),
             conversation_id: session_id.clone(),
-            source: "codex_session".to_string(),
-            workspace: "Codex 会话".to_string(),
+            source: if is_bridge_origin {
+                "codex_bridge".to_string()
+            } else {
+                "codex_session".to_string()
+            },
+            workspace: if is_bridge_origin {
+                "Codex 协同".to_string()
+            } else {
+                "Codex 会话".to_string()
+            },
             timestamp: event.timestamp_ms.div_euclid(1_000),
             time_text: format_local_hms(event.timestamp_ms.div_euclid(1_000)),
             time_uncertain: false,
@@ -1499,6 +1509,7 @@ const CODEX_MAX_REASONABLE_TPS: f64 = 2000.0;
 fn parse_codex_rollout(reader: impl BufRead, file_stem: &str) -> CodexRollout {
     let mut events = Vec::new();
     let mut session_id = file_stem.to_string();
+    let mut is_bridge_origin = false;
     let mut current_turn_id = None;
     let mut turn_started_ms = None;
     let mut current_model = Arc::<str>::from("codex");
@@ -1557,6 +1568,14 @@ fn parse_codex_rollout(reader: impl BufRead, file_stem: &str) -> CodexRollout {
                     .filter(|s| !s.is_empty())
                 {
                     session_id = sid.to_string();
+                }
+                if payload
+                    .get("originator")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("agy-codex-bridge"))
+                    .unwrap_or(false)
+                {
+                    is_bridge_origin = true;
                 }
             }
             continue;
@@ -1757,7 +1776,11 @@ fn parse_codex_rollout(reader: impl BufRead, file_stem: &str) -> CodexRollout {
         }
     }
 
-    CodexRollout { session_id, events }
+    CodexRollout {
+        session_id,
+        is_bridge_origin,
+        events,
+    }
 }
 
 fn usage_sources(filter: Option<&str>) -> (bool, bool, bool) {
@@ -1799,11 +1822,10 @@ pub fn build_usage_dashboard(
     let (since_ts, range_label) = resolve_usage_range(range, now);
 
     let (include_agy, include_bridge, include_codex_sessions) = usage_sources(source_filter);
+    let need_codex_rollouts = include_codex_sessions || include_bridge;
     let agy_dir = include_agy.then(conversations_dir).flatten();
-    let bridge_file = (include_bridge || include_codex_sessions)
-        .then(bridge_usage_file)
-        .flatten();
-    let codex_dir = include_codex_sessions.then(codex_sessions_dir).flatten();
+    let bridge_file = need_codex_rollouts.then(bridge_usage_file).flatten();
+    let codex_dir = need_codex_rollouts.then(codex_sessions_dir).flatten();
     if include_agy
         && include_bridge
         && include_codex_sessions
@@ -1834,12 +1856,12 @@ pub fn build_usage_dashboard(
         }
     }
 
-    // 仅查询原生会话时，读取 Bridge 轮次索引即可。
+    // 扫描 Codex rollout 前始终构建 Bridge 轮次索引，既能去重已落盘协同任务，又能把运行中的协同 rollout 实时归到 codex_bridge。
     let mut bridge_turn_index = BridgeTurnIndex::default();
     if let Some(path) = bridge_file {
         let (bridge_recs, scanned_count) = scan_bridge_usage_file(
             &path,
-            include_codex_sessions.then_some(&mut bridge_turn_index),
+            need_codex_rollouts.then_some(&mut bridge_turn_index),
             include_bridge.then_some((since_ts, prices)),
         );
         if include_bridge {
@@ -1851,7 +1873,9 @@ pub fn build_usage_dashboard(
     if let Some(dir) = codex_dir {
         let mut rollout_files = Vec::new();
         collect_codex_rollout_files(&dir, since_ts, &mut rollout_files);
-        scanned_codex_session_count = rollout_files.len();
+        if include_codex_sessions {
+            scanned_codex_session_count = rollout_files.len();
+        }
         // 丢弃已删除或不在当前扫描范围内的缓存项。
         if let Some(cache) = CODEX_ROLLOUT_CACHE.get() {
             let paths: HashSet<_> = rollout_files.iter().collect();
@@ -1861,7 +1885,13 @@ pub fn build_usage_dashboard(
         }
         for path in rollout_files {
             let recs = scan_single_codex_rollout(&path, since_ts, prices, &bridge_turn_index);
-            all_records.extend(recs);
+            for rec in recs {
+                let wanted = (rec.source == "codex_session" && include_codex_sessions)
+                    || (rec.source == "codex_bridge" && include_bridge);
+                if wanted {
+                    all_records.push(rec);
+                }
+            }
         }
     }
 
@@ -2830,6 +2860,48 @@ mod tests {
         assert_eq!(native_recs[1].input_tokens, 1395);
         assert_eq!(native_recs[1].cache_read_tokens, 31104);
         assert_eq!(native_recs[1].output_tokens, 304);
+
+        // 4. 运行中的协同任务（originator = agy-codex-bridge，尚未写入 usage.jsonl）：
+        // 应直接归类为 codex_bridge，而不是错算到 codex_session；待 usage.jsonl 落盘后自动去重。
+        let running_bridge_rollout =
+            tmp_dir.join("rollout-2026-12-18T03-04-46-tid-bridge-live.jsonl");
+        fs::write(
+            &running_bridge_rollout,
+            concat!(
+                "{\"timestamp\":\"2026-12-18T03:04:46Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"tid-bridge-live\",\"originator\":\"agy-codex-bridge\"}}\n",
+                "{\"timestamp\":\"2026-12-18T03:04:47Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-live-1\",\"model\":\"gpt-6.3-astra\"}}\n",
+                "{\"timestamp\":\"2026-12-18T03:05:10Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":5000,\"cached_input_tokens\":3000,\"output_tokens\":400}}}}\n",
+            ),
+        )
+        .unwrap();
+        let empty_bridge_idx = BridgeTurnIndex::default();
+        let live_recs =
+            scan_single_codex_rollout(&running_bridge_rollout, 0, &prices, &empty_bridge_idx);
+        assert_eq!(live_recs.len(), 1);
+        assert_eq!(live_recs[0].source, "codex_bridge");
+        assert_eq!(live_recs[0].workspace, "Codex 协同");
+        assert_eq!(live_recs[0].input_tokens, 2000);
+        assert_eq!(live_recs[0].cache_read_tokens, 3000);
+        assert_eq!(live_recs[0].output_tokens, 400);
+
+        // 任务结束落盘到 usage.jsonl 后，rollout 同轮次自动去重不重复计算
+        let mut flushed_idx = BridgeTurnIndex::default();
+        let flushed_row = serde_json::json!({
+            "timestamp": "2026-12-18T03:05:12Z",
+            "threadId": "tid-bridge-live",
+            "turnId": "turn-live-1",
+            "inputTokens": 2000,
+            "cacheReadTokens": 3000,
+            "outputTokens": 400
+        });
+        flushed_idx.insert(
+            "tid-bridge-live",
+            Some("turn-live-1"),
+            flushed_row.as_object().unwrap(),
+        );
+        let dedup_recs =
+            scan_single_codex_rollout(&running_bridge_rollout, 0, &prices, &flushed_idx);
+        assert!(dedup_recs.is_empty());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

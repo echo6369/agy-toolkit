@@ -22,6 +22,18 @@ pub fn vaults_dir() -> PathBuf {
     dir
 }
 
+pub fn codex_vaults_dir() -> PathBuf {
+    let dir = toolkit_data_dir().join("codex_vaults");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn codex_backups_dir() -> PathBuf {
+    let dir = toolkit_data_dir().join("codex_backups");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn state_file_path() -> PathBuf {
     toolkit_data_dir().join("state.json")
 }
@@ -280,6 +292,10 @@ fn default_state() -> AppStateData {
         enhancement: EnhancementConfig::default(),
         model_prices: default_model_prices(),
         last_watchdog_event: None,
+        codex_active_account_id: None,
+        codex_accounts: Vec::new(),
+        codex_unify_history_on_switch: true,
+        codex_auto_restart_on_switch: true,
     }
 }
 

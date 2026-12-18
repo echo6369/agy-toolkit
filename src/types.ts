@@ -10,6 +10,91 @@ export interface AccountProfile {
   isActive: boolean;
 }
 
+export type CodexAccountKind = "oauth" | "api";
+
+export interface CodexQuotaWindow {
+  usedPercent: number;
+  limitWindowSeconds: number | null;
+  resetAfterSeconds: number | null;
+  resetAt: number | null;
+}
+
+export interface CodexAccountQuota {
+  planType: string | null;
+  allowed: boolean;
+  limitReached: boolean;
+  primary: CodexQuotaWindow | null;
+  secondary: CodexQuotaWindow | null;
+  hasCredits: boolean;
+  unlimitedCredits: boolean;
+  creditsBalance: string | null;
+  fetchedAt: string;
+  error: string | null;
+}
+
+export interface CodexAccountProfile {
+  id: string;
+  name: string;
+  kind: CodexAccountKind;
+  email: string | null;
+  planType: string | null;
+  chatgptAccountId: string | null;
+  baseUrl: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  requiresOpenaiAuth: boolean;
+  disableResponseStorage: boolean | null;
+  note: string;
+  color: string;
+  lastUsedAt: string | null;
+  hasVault: boolean;
+  isActive: boolean;
+  importSourceId: string | null;
+  lastQuota: CodexAccountQuota | null;
+}
+
+export interface CodexLiveStatus {
+  authMode: "chatgpt" | "apikey" | "none" | string;
+  email: string | null;
+  planType: string | null;
+  chatgptAccountId: string | null;
+  modelProvider: string | null;
+  baseUrl: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  codexRunning: boolean;
+  codexCliAvailable: boolean;
+  ccSwitchDetected: boolean;
+  unifyHistoryOnSwitch: boolean;
+  autoRestartOnSwitch: boolean;
+  matchedAccountId: string | null;
+}
+
+export interface CodexSwitchResult {
+  account: CodexAccountProfile;
+  writtenBackPrevious: string | null;
+  unifiedThreads: number;
+  unifiedSessions: number;
+  backupCreated: string | null;
+  codexRunning: boolean;
+  restartedCodex: boolean;
+  restartMessage: string | null;
+}
+
+export interface CodexHistoryUnifyResult {
+  unifiedThreads: number;
+  unifiedSessions: number;
+  backupCreated: string | null;
+}
+
+export interface CcSwitchImportResult {
+  importedOauth: number;
+  updatedOauth?: number;
+  importedApi: number;
+  skippedDuplicates: number;
+  warnings: string[];
+}
+
 export interface ModelPrice {
   inputPerMillion: number;
   outputPerMillion: number;
@@ -214,7 +299,7 @@ export interface CodexConfigWrite {
   backupPath: string | null;
 }
 
-export type CodexCategory = "APPROVE" | "WARN" | "BLOCK" | "FAILED" | "CANCELLED" | "EXECUTED" | "OTHER";
+export type CodexCategory = "RUNNING" | "APPROVE" | "WARN" | "BLOCK" | "FAILED" | "CANCELLED" | "EXECUTED" | "OTHER";
 
 export interface CodexHistoryUsage {
   calls: number;

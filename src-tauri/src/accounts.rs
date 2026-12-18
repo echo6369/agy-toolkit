@@ -36,16 +36,39 @@ pub fn hidden_command_path(program: &std::path::Path) -> Command {
     cmd
 }
 
-const CRED_TARGET_NAME: &str = "gemini:antigravity";
+const CRED_TARGET_UNIFIED: &str = "gemini:antigravity-unified";
+const CRED_TARGET_LEGACY: &str = "gemini:antigravity";
+const CRED_TARGET_CANDIDATES: [&str; 2] = [CRED_TARGET_UNIFIED, CRED_TARGET_LEGACY];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemCredential {
+    pub target_name: String,
+    pub blob: Vec<u8>,
+    pub user_name: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CredentialVaultPayload {
+    /// Windows Credential Manager 的目标名称（新版为 gemini:antigravity-unified，旧快照缺省为 gemini:antigravity）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_target_name: Option<String>,
     /// Windows Credential Manager 中的原始凭据字节（Base64）
     credential_blob_b64: String,
     credential_user_name: Option<String>,
     /// %APPDATA%\Antigravity\credential-user-scope 内容
     user_scope: Option<String>,
     saved_at: String,
+}
+
+fn resolve_credential_target_name(target_name: Option<&str>) -> Result<&'static str, String> {
+    match target_name.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(CRED_TARGET_LEGACY),
+        Some(name) => CRED_TARGET_CANDIDATES
+            .iter()
+            .copied()
+            .find(|&candidate| candidate == name)
+            .ok_or_else(|| format!("不支持的凭据目标名称: {name}")),
+    }
 }
 
 pub fn agy_roaming_dir() -> PathBuf {
@@ -391,13 +414,13 @@ pub(crate) mod win_cred {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn read_system_credential() -> Result<Credential, String> {
+    pub fn read_system_credential() -> Result<SystemCredential, String> {
         read_optional_system_credential()?
             .ok_or_else(|| "找不到 Antigravity 的 Windows 凭据，请确认已登录".to_string())
     }
 
-    pub fn read_optional_system_credential() -> Result<Option<Credential>, String> {
-        let target_w = to_wide(CRED_TARGET_NAME);
+    fn read_system_credential_target(target_name: &str) -> Result<Option<SystemCredential>, String> {
+        let target_w = to_wide(target_name);
         let mut pcred: *mut CREDENTIALW = ptr::null_mut();
         unsafe {
             if let Err(e) = CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred) {
@@ -419,25 +442,54 @@ pub(crate) mod win_cred {
                 cred.UserName.to_string().ok()
             };
             CredFree(pcred as *const _);
-            Ok(Some((blob, user_name)))
+            Ok(Some(SystemCredential {
+                target_name: target_name.to_string(),
+                blob,
+                user_name,
+            }))
         }
     }
 
-    pub fn clear_system_credential() -> Result<(), String> {
-        let target = to_wide(CRED_TARGET_NAME);
-        match unsafe { windows::Win32::Security::Credentials::CredDeleteW(
-            PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0,
-        ) } {
+    pub fn read_optional_system_credential() -> Result<Option<SystemCredential>, String> {
+        for target_name in CRED_TARGET_CANDIDATES {
+            if let Some(cred) = read_system_credential_target(target_name)? {
+                return Ok(Some(cred));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn read_all_system_credentials() -> Result<Vec<SystemCredential>, String> {
+        let mut creds = Vec::new();
+        for target_name in CRED_TARGET_CANDIDATES {
+            if let Some(cred) = read_system_credential_target(target_name)? {
+                creds.push(cred);
+            }
+        }
+        Ok(creds)
+    }
+
+    pub fn clear_system_credential_target(target_name: &str) -> Result<(), String> {
+        let target_name = resolve_credential_target_name(Some(target_name))?;
+        let target = to_wide(target_name);
+        match unsafe {
+            windows::Win32::Security::Credentials::CredDeleteW(
+                PCWSTR(target.as_ptr()),
+                CRED_TYPE_GENERIC,
+                0,
+            )
+        } {
             Ok(()) => Ok(()),
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => Ok(()),
             Err(e) => Err(format!("删除 Windows 凭据失败: {e}")),
         }
     }
 
-    pub fn write_system_credential(blob: &[u8], user_name: Option<&str>) -> Result<(), String> {
-        let mut target_w = to_wide(CRED_TARGET_NAME);
-        let mut user_w = user_name.map(to_wide);
-        let mut blob_buf = blob.to_vec();
+    pub fn write_system_credential(cred_data: &SystemCredential) -> Result<(), String> {
+        let target_name = resolve_credential_target_name(Some(&cred_data.target_name))?;
+        let mut target_w = to_wide(target_name);
+        let mut user_w = cred_data.user_name.as_deref().map(to_wide);
+        let mut blob_buf = cred_data.blob.clone();
 
         let cred = CREDENTIALW {
             Flags: CRED_FLAGS(0),
@@ -459,6 +511,19 @@ pub(crate) mod win_cred {
 
         unsafe {
             CredWriteW(&cred, 0).map_err(|e| format!("写入 Windows 凭据失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 按传入集合同步候选目标名：写入目标凭据并清理其他候选目标名，避免新旧凭据并存引发客户端读取错乱
+    pub fn apply_system_credentials(creds: &[SystemCredential]) -> Result<(), String> {
+        for cred in creds {
+            write_system_credential(cred)?;
+        }
+        for candidate in CRED_TARGET_CANDIDATES {
+            if !creds.iter().any(|cred| cred.target_name == candidate) {
+                clear_system_credential_target(candidate)?;
+            }
         }
         Ok(())
     }
@@ -528,10 +593,11 @@ fn read_vault_payload(account_id: &str) -> Result<CredentialVaultPayload, String
 
 #[cfg(windows)]
 fn current_credential_payload() -> Result<CredentialVaultPayload, String> {
-    let (blob, user_name) = win_cred::read_system_credential()?;
+    let cred = win_cred::read_system_credential()?;
     Ok(CredentialVaultPayload {
-        credential_blob_b64: B64.encode(&blob),
-        credential_user_name: user_name,
+        credential_target_name: Some(cred.target_name),
+        credential_blob_b64: B64.encode(&cred.blob),
+        credential_user_name: cred.user_name,
         user_scope: read_user_scope(&agy_roaming_dir().join("credential-user-scope"))?,
         saved_at: Utc::now().to_rfc3339(),
     })
@@ -595,8 +661,8 @@ fn extract_email_from_blob(blob: &[u8]) -> Option<String> {
 pub fn read_current_login_email() -> Option<String> {
     #[cfg(windows)]
     {
-        if let Ok((blob, _)) = win_cred::read_system_credential() {
-            if let Some(email) = extract_email_from_blob(&blob) {
+        if let Ok(cred) = win_cred::read_system_credential() {
+            if let Some(email) = extract_email_from_blob(&cred.blob) {
                 return Some(email);
             }
         }
@@ -648,8 +714,6 @@ pub fn snapshot_current_credential(account_id: &str) -> Result<Option<String>, S
     }
 }
 
-type Credential = (Vec<u8>, Option<String>);
-
 fn read_user_scope(path: &std::path::Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(scope) => Ok(Some(scope)),
@@ -673,19 +737,19 @@ fn set_user_scope(path: &std::path::Path, scope: Option<&str>) -> Result<(), Str
 }
 
 fn commit_account_switch(
-    target: &Credential,
+    target: &SystemCredential,
     target_scope: Option<&str>,
-    previous: Option<&Credential>,
+    previous: &[SystemCredential],
     previous_scope: Option<&str>,
-    write_credential: impl Fn(Option<&Credential>) -> Result<(), String>,
+    apply_credentials: impl Fn(&[SystemCredential]) -> Result<(), String>,
     write_scope: impl Fn(Option<&str>) -> Result<(), String>,
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let result = write_credential(Some(target))
+    let result = apply_credentials(std::slice::from_ref(target))
         .and_then(|()| write_scope(target_scope))
         .and_then(|()| save());
     if let Err(err) = result {
-        let rollback_errors: Vec<_> = [write_credential(previous), write_scope(previous_scope)]
+        let rollback_errors: Vec<_> = [apply_credentials(previous), write_scope(previous_scope)]
             .into_iter()
             .filter_map(Result::err)
             .collect();
@@ -718,6 +782,7 @@ pub fn switch_to_account(
         validate_switch_target(&latest, target_id)?;
     }
     let payload = read_vault_payload(target_id)?;
+    let target_name = resolve_credential_target_name(payload.credential_target_name.as_deref())?;
     let blob = B64.decode(&payload.credential_blob_b64)
         .map_err(|e| format!("解码凭据数据失败: {e}"))?;
     if blob.is_empty() || blob.len() > windows::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
@@ -725,7 +790,11 @@ pub fn switch_to_account(
     {
         return Err("目标凭据快照内容无效".to_string());
     }
-    let target = (blob, payload.credential_user_name);
+    let target = SystemCredential {
+        target_name: target_name.to_string(),
+        blob,
+        user_name: payload.credential_user_name,
+    };
 
     // 客户端退出可能耗时，期间允许保存设置或编辑账号资料。
     let was_running = !checked_my_agy_pids()?.is_empty();
@@ -734,7 +803,7 @@ pub fn switch_to_account(
     let cfg = latest.enhancement.clone();
     let result = (|| {
         validate_switch_target(&latest, target_id)?;
-        let previous = win_cred::read_optional_system_credential()?;
+        let previous = win_cred::read_all_system_credentials()?;
         let scope_path = agy_roaming_dir().join("credential-user-scope");
         let previous_scope = read_user_scope(&scope_path)?;
         let mut updated = latest.clone();
@@ -750,12 +819,9 @@ pub fn switch_to_account(
         commit_account_switch(
             &target,
             payload.user_scope.as_deref(),
-            previous.as_ref(),
+            &previous,
             previous_scope.as_deref(),
-            |credential| match credential {
-                Some((blob, name)) => win_cred::write_system_credential(blob, name.as_deref()),
-                None => win_cred::clear_system_credential(),
-            },
+            win_cred::apply_system_credentials,
             |scope| set_user_scope(&scope_path, scope),
             || save_state(&updated),
         )?;
@@ -842,12 +908,59 @@ mod tests {
 
     fn payload(email: Option<&str>, token: &str) -> CredentialVaultPayload {
         CredentialVaultPayload {
+            credential_target_name: Some(CRED_TARGET_UNIFIED.into()),
             credential_blob_b64: B64
                 .encode(json!({"id_token_email": email, "token": token}).to_string()),
             credential_user_name: None,
             user_scope: Some("same-scope".into()),
             saved_at: String::new(),
         }
+    }
+
+    #[test]
+    fn credential_target_name_resolves_unified_legacy_and_rejects_unknown() {
+        assert_eq!(CRED_TARGET_CANDIDATES, [CRED_TARGET_UNIFIED, CRED_TARGET_LEGACY]);
+        assert_eq!(resolve_credential_target_name(None).unwrap(), CRED_TARGET_LEGACY);
+        assert_eq!(resolve_credential_target_name(Some("  ")).unwrap(), CRED_TARGET_LEGACY);
+        assert_eq!(
+            resolve_credential_target_name(Some(CRED_TARGET_UNIFIED)).unwrap(),
+            CRED_TARGET_UNIFIED
+        );
+        assert_eq!(
+            resolve_credential_target_name(Some(CRED_TARGET_LEGACY)).unwrap(),
+            CRED_TARGET_LEGACY
+        );
+        assert!(resolve_credential_target_name(Some("gemini:other")).is_err());
+    }
+
+    #[test]
+    fn legacy_vault_json_deserializes_without_target_name_and_parses_unified_email() {
+        let legacy_json = json!({
+            "credential_blob_b64": B64.encode(r#"{"id_token_email":"old@example.com"}"#),
+            "credential_user_name": null,
+            "user_scope": "scope-1",
+            "saved_at": "2026-01-01T00:00:00Z"
+        });
+        let parsed: CredentialVaultPayload = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.credential_target_name, None);
+        assert_eq!(
+            resolve_credential_target_name(parsed.credential_target_name.as_deref()).unwrap(),
+            CRED_TARGET_LEGACY
+        );
+        assert_eq!(vault_payload_email(&parsed).as_deref(), Some("old@example.com"));
+
+        let unified_blob = json!({
+            "token": {"access_token": "a", "token_type": "Bearer", "refresh_token": "r", "expiry": "2026-12-18T00:00:00Z"},
+            "auth_method": "oauth",
+            "unified": true,
+            "id_token_email": "unified@example.com",
+            "writer_id": "writer-1"
+        })
+        .to_string();
+        assert_eq!(
+            extract_email_from_blob(unified_blob.as_bytes()).as_deref(),
+            Some("unified@example.com")
+        );
     }
 
     #[test]
@@ -913,19 +1026,27 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
         let scope = dir.join("credential-user-scope");
-        let previous = (vec![1], Some("旧账号".to_string()));
-        let target = (vec![2], Some("新账号".to_string()));
-        let credential = RefCell::new(Some(previous.clone()));
+        let previous = vec![SystemCredential {
+            target_name: CRED_TARGET_UNIFIED.to_string(),
+            blob: vec![1],
+            user_name: Some("antigravity-unified".to_string()),
+        }];
+        let target = SystemCredential {
+            target_name: CRED_TARGET_LEGACY.to_string(),
+            blob: vec![2],
+            user_name: Some("新账号".to_string()),
+        };
+        let credentials = RefCell::new(previous.clone());
 
         for failure in ["scope", "state", "none"] {
             fs::write(&scope, "旧 scope").unwrap();
             let err = commit_account_switch(
                 &target,
                 None,
-                Some(&previous),
+                &previous,
                 Some("旧 scope"),
                 |value| {
-                    *credential.borrow_mut() = value.cloned();
+                    *credentials.borrow_mut() = value.to_vec();
                     Ok(())
                 },
                 |value| {
@@ -945,11 +1066,11 @@ mod tests {
             );
             if failure == "none" {
                 err.unwrap();
-                assert_eq!(*credential.borrow(), Some(target.clone()));
+                assert_eq!(*credentials.borrow(), vec![target.clone()]);
                 assert_eq!(read_user_scope(&scope).unwrap(), None);
             } else {
                 assert!(err.unwrap_err().contains("已恢复"));
-                assert_eq!(*credential.borrow(), Some(previous.clone()));
+                assert_eq!(*credentials.borrow(), previous);
                 assert_eq!(read_user_scope(&scope).unwrap().as_deref(), Some("旧 scope"));
             }
         }
@@ -959,12 +1080,17 @@ mod tests {
     #[test]
     fn account_switch_attempts_both_rollbacks_and_reports_errors() {
         let scope_restored = std::cell::Cell::new(false);
+        let target = SystemCredential {
+            target_name: CRED_TARGET_UNIFIED.to_string(),
+            blob: vec![2],
+            user_name: None,
+        };
         let err = commit_account_switch(
-            &(vec![2], None),
+            &target,
             None,
-            None,
+            &[],
             Some("旧 scope"),
-            |value| if value.is_none() { Err("模拟删除凭据失败".into()) } else { Ok(()) },
+            |value| if value.is_empty() { Err("模拟删除凭据失败".into()) } else { Ok(()) },
             |value| {
                 scope_restored.set(value == Some("旧 scope"));
                 Ok(())
@@ -995,6 +1121,10 @@ mod tests {
             enhancement: Default::default(),
             model_prices: Default::default(),
             last_watchdog_event: None,
+            codex_active_account_id: None,
+            codex_accounts: Vec::new(),
+            codex_unify_history_on_switch: true,
+            codex_auto_restart_on_switch: true,
         }
     }
 

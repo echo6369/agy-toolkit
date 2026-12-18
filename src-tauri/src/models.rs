@@ -30,6 +30,157 @@ pub struct SwitchLogEntry {
     pub account_name: String,
 }
 
+fn default_codex_color() -> String {
+    "#38bdf8".to_string()
+}
+
+/// Codex 官方额度单个时间窗口（如 5h 主窗口 / 7d 周窗口）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexQuotaWindow {
+    /// 已用百分比 (0.0 - 100.0)
+    pub used_percent: f64,
+    /// 窗口时长（秒），如 18000 = 5h，604800 = 7d
+    #[serde(default)]
+    pub limit_window_seconds: Option<i64>,
+    /// 距离重置还剩秒数（抓取时刻）
+    #[serde(default)]
+    pub reset_after_seconds: Option<i64>,
+    /// 重置时间 Unix 秒时间戳
+    #[serde(default)]
+    pub reset_at: Option<i64>,
+}
+
+/// Codex 官方账号最近一次手动查询到的额度快照（按需查询缓存，不后台轮询）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccountQuota {
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub limit_reached: bool,
+    #[serde(default)]
+    pub primary: Option<CodexQuotaWindow>,
+    #[serde(default)]
+    pub secondary: Option<CodexQuotaWindow>,
+    #[serde(default)]
+    pub has_credits: bool,
+    #[serde(default)]
+    pub unlimited_credits: bool,
+    #[serde(default)]
+    pub credits_balance: Option<String>,
+    pub fetched_at: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 单个本地保存的 Codex 账号 / Provider 档案（凭据通过 Windows DPAPI 单独加密落盘）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccountProfile {
+    pub id: String,
+    pub name: String,
+    /// "oauth"（ChatGPT 官方 OAuth 快照）| "api"（自定义 API 中转站）
+    pub kind: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    /// ChatGPT 套餐标识（纯本地解析 id_token，如 plus / pro / team / free）
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    /// OAuth 账号 ID（切走前用于匹配当前 ~/.codex/auth.json 并自动回写最新 token）
+    #[serde(default)]
+    pub chatgpt_account_id: Option<String>,
+    /// API 中转站 Base URL（kind == "api" 时使用）
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 可选默认模型（留空时沿用当前 config.toml）
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 可选推理强度（low / medium / high / xhigh 等）
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// 是否在 [model_providers.custom] 中写入 requires_openai_auth = true
+    #[serde(default = "default_true")]
+    pub requires_openai_auth: bool,
+    /// 可选：部分自建中转站需要 disable_response_storage = true
+    #[serde(default)]
+    pub disable_response_storage: Option<bool>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_codex_color")]
+    pub color: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub has_vault: bool,
+    #[serde(default)]
+    pub is_active: bool,
+    /// 外部导入来源 ID（用于从 cc-switch 幂等导入去重）
+    #[serde(default)]
+    pub import_source_id: Option<String>,
+    /// 最近一次手动查询到的官方额度快照（仅官方 OAuth 账号）
+    #[serde(default)]
+    pub last_quota: Option<CodexAccountQuota>,
+}
+
+/// Codex 本机实时状态（纯本地只读解析 ~/.codex/auth.json 与 config.toml）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLiveStatus {
+    /// "chatgpt" | "apikey" | "none"
+    pub auth_mode: String,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub chatgpt_account_id: Option<String>,
+    pub model_provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub codex_running: bool,
+    pub codex_cli_available: bool,
+    pub cc_switch_detected: bool,
+    pub unify_history_on_switch: bool,
+    pub auto_restart_on_switch: bool,
+    pub matched_account_id: Option<String>,
+}
+
+/// Codex 切号操作结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexSwitchResult {
+    pub account: CodexAccountProfile,
+    pub written_back_previous: Option<String>,
+    pub unified_threads: usize,
+    pub unified_sessions: usize,
+    pub backup_created: Option<String>,
+    pub codex_running: bool,
+    pub restarted_codex: bool,
+    pub restart_message: Option<String>,
+}
+
+/// 手动统一 Codex 历史会话可见性结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexHistoryUnifyResult {
+    pub unified_threads: usize,
+    pub unified_sessions: usize,
+    pub backup_created: Option<String>,
+}
+
+/// 从本机 ~/.cc-switch 一次性导入 Codex 配置的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CcSwitchImportResult {
+    pub imported_oauth: usize,
+    #[serde(default)]
+    pub updated_oauth: usize,
+    pub imported_api: usize,
+    pub skipped_duplicates: usize,
+    pub warnings: Vec<String>,
+}
+
 /// 模型单价配置（美元 / 1M tokens）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -446,4 +597,14 @@ pub struct AppStateData {
     pub enhancement: EnhancementConfig,
     pub model_prices: HashMap<String, ModelPrice>,
     pub last_watchdog_event: Option<String>,
+    #[serde(default)]
+    pub codex_active_account_id: Option<String>,
+    #[serde(default)]
+    pub codex_accounts: Vec<CodexAccountProfile>,
+    /// 切换 Codex 账号时是否自动统一历史会话可见性（默认开启）
+    #[serde(default = "default_true")]
+    pub codex_unify_history_on_switch: bool,
+    /// 切换 Codex 账号后是否自动重启 Codex Desktop（默认开启）
+    #[serde(default = "default_true")]
+    pub codex_auto_restart_on_switch: bool,
 }

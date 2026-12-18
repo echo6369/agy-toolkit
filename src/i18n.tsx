@@ -134,7 +134,7 @@ const zh = {
     noHistory: "没有匹配的协同记录。",
     columns: { time: "时间", result: "结果", project: "项目", review: "任务内容", duration: "耗时" },
     kind: { plan: "方案", diff: "代码", followup: "复核", execution: "执行" },
-    category: { APPROVE: "通过", WARN: "提醒", BLOCK: "发现问题", FAILED: "失败", CANCELLED: "已取消", EXECUTED: "执行完成", OTHER: "其他" },
+    category: { RUNNING: "运行中", APPROVE: "通过", WARN: "提醒", BLOCK: "发现问题", FAILED: "失败", CANCELLED: "已取消", EXECUTED: "执行完成", OTHER: "其他" },
     errors: {
       unknown: "操作失败。",
       homeUnavailable: "找不到用户主目录。",
@@ -261,6 +261,8 @@ const zh = {
     priceCacheWrite: "缓存写入",
   },
   accounts: {
+    tabAgy: "Antigravity 账号",
+    tabCodex: "Codex 账号",
     title: "本地账号切换（零外网快照）",
     desc: "纯本地 Windows DPAPI 加密凭据快照；切走前自动回写当前最新 token，始终只启动官方原版客户端",
     currentLoginTitle: "从本地 Windows 凭据管理器读取的当前 Antigravity 登录邮箱",
@@ -323,6 +325,136 @@ const zh = {
     deleteDescSuffix: "），该操作不可恢复。",
     confirmOverwriteBtn: "确认覆盖原凭据",
     confirmDeleteBtn: "确认删除",
+  },
+  codexAccounts: {
+    title: "Codex 轻量切号（保留对话）",
+    desc: "DPAPI 加密管理官方 OAuth 与 API 中转站；切走前自动回写最新 token，统一 model_provider 与历史会话可见性，无损局部改写 config.toml",
+    liveOfficial: (email: string | null, plan: string | null) =>
+      `官方 OAuth${email ? ` · ${email}` : ""}${plan ? ` (${plan.toUpperCase()})` : ""}`,
+    liveApi: (url: string | null, model: string | null) =>
+      `API 中转${url ? ` · ${url}` : ""}${model ? ` · ${model}` : ""}`,
+    liveNone: "未检测到 ~/.codex/auth.json",
+    unifySwitchLabel: "切号时自动统一历史会话可见性",
+    unifySwitchHint: "默认开启：统一 state_5.sqlite 的 model_provider 并解除账号隔离，切换后保留全部历史对话（首次自动备份）",
+    autoRestartLabel: "切号后自动重启 Codex",
+    autoRestartHint: "默认开启：切号前优雅关闭旧 Codex Desktop 防覆盖/锁库，切完自动拉起官方 Codex 立即生效",
+    unifyNowBtn: "立即统一历史会话",
+    addAccountBtn: "添加账号",
+    addModalTitle: "添加 Codex 账号",
+    settingsBtn: "切号设置",
+    filterAll: "全部",
+    filterOauth: "官方 OAuth",
+    filterApi: "API 中转",
+    activeCurrentBtn: "当前使用",
+    unifyDone: (threads: number, sessions: number) =>
+      threads > 0
+        ? `已统一 ${threads} 条历史会话（同步 ${sessions} 个会话元数据），切号后全部可见`
+        : "全部历史会话均已统一，无需变更",
+    importCcBtn: "从 cc-switch 导入",
+    importingCcBtn: "导入中...",
+    importCcDone: (oauth: number, updatedOauth: number, api: number, skipped: number): string => {
+      const parts: string[] = [];
+      if (oauth > 0 || api > 0) parts.push(`新增 ${oauth} 个官方账号、${api} 个中转站`);
+      if (updatedOauth > 0) parts.push(`刷新 ${updatedOauth} 个官方账号最新凭据`);
+      if (parts.length === 0) parts.push("所有账号已是最新");
+      if (skipped > 0) parts.push(`跳过 ${skipped} 个未变更项`);
+      return `从 cc-switch 导入完成：${parts.join("，")}`;
+    },
+    restartCodexBtn: "重启 Codex",
+    restartingCodexBtn: "重启中...",
+    checkQuotaBtn: "查额度",
+    checkingQuotaBtn: "查询中...",
+    checkAllQuotasBtn: "查全部额度",
+    checkingAllQuotasBtn: "查询中...",
+    quotaPrimaryLabel: "5h 额度",
+    quotaSecondaryLabel: "7d 周额度",
+    quotaRemaining: (pct: number): string => `剩余 ${pct}%`,
+    quotaLimitReached: "已触顶",
+    quotaCreditsUnlimited: "Credits 无限",
+    quotaCreditsBalance: (bal: string): string => `Credits ${bal}`,
+    quotaResetDone: "窗口已重置（可刷新）",
+    quotaResetIn: (dur: string, at: string): string => `${dur}后重置 (${at})`,
+    quotaUpdatedAt: (time: string): string => `更新于 ${time}`,
+    quotaSingleOk: (name: string): string => `已刷新「${name}」官方额度`,
+    quotaBatchDone: (ok: number, fail: number): string =>
+      fail > 0
+        ? `额度查询完成：成功 ${ok} 个，失败 ${fail} 个`
+        : `已刷新全部 ${ok} 个官方账号额度`,
+    warmupBtnTitle: "唤醒 5h 计时（不切号、不落盘聊天记录，向该号发一条极简消息以锁定 5h 重置窗口）",
+    warmingUpTitle: "正在隔离唤醒该账号的 5h 计时…",
+    warmupDoneMsg: (name: string): string =>
+      `已唤醒「${name}」5h 额度计时并刷新最新额度（未切换当前主账号）`,
+    quotaUnstartedHint: "（未发消息前尚未锁定计时）",
+    codexRunningBadge: "Codex 运行中",
+    codexStoppedBadge: "Codex 未运行",
+    addOauthTab: "官方 OAuth 账号",
+    addApiTab: "API 中转站",
+    oauthNamePlaceholder: "名称（留空自动用邮箱前缀）",
+    oauthNotePlaceholder: "备注（可选，如：主力 Plus / 备用 Pro）",
+    captureCurrentBtn: "捕获当前已登录账号",
+    officialLoginBtn: "官方授权登录新增",
+    loggingInBtn: "等待浏览器登录...",
+    officialLoginHint: "将先自动备份当前账号，再调用官方 codex.exe login 打开浏览器完成登录并加密入库",
+    apiNamePlaceholder: "中转站名称（如：自建 GPT）",
+    apiUrlPlaceholder: "Base URL（如：https://api.example.com/v1）",
+    apiKeyPlaceholder: "API Key（DPAPI 加密保存，不落明文）",
+    apiKeyEditPlaceholder: "留空则保留原加密 API Key",
+    apiModelPlaceholder: "默认模型（可选，如：gpt-6.3-astra）",
+    apiEffortPlaceholder: "推理强度（可选）",
+    apiNotePlaceholder: "备注（可选）",
+    requiresAuthLabel: "requires_openai_auth = true",
+    disableStorageLabel: "disable_response_storage = true（部分自建中转需要）",
+    addApiBtn: "保存 API 档位",
+    emptyList: "尚未添加 Codex 账号。可点击上方「从 cc-switch 导入」、「捕获当前已登录账号」或添加 API 中转站。",
+    kindOauthBadge: "官方 OAuth",
+    kindApiBadge: "API 中转",
+    activeBadge: "当前使用中",
+    vaultReadyBadge: "已加密就绪",
+    vaultEmptyBadge: "缺少凭据",
+    switchBtn: "一键切换",
+    switchAndRestartBtn: "切换并重启",
+    switchingBtn: "切换中...",
+    recaptureBtn: "更新快照",
+    recaptureTitle: "用当前 ~/.codex/auth.json 更新此官方账号的加密快照",
+    editBtn: "编辑",
+    saveBtn: "保存",
+    cancelBtn: "取消",
+    deleteBtnTitle: "删除此 Codex 档位及本地加密凭据",
+    confirmDeleteTitle: (name: string) => `确认删除 Codex 账号「${name}」？`,
+    confirmDeleteDesc: (name: string) =>
+      `删除后将移除「${name}」的本地 DPAPI 加密凭据文件，不会影响 ~/.codex 历史对话。`,
+    confirmDeleteBtn: "确认删除",
+    switchedMsg: (
+      name: string,
+      wb: string | null,
+      threads: number,
+      running: boolean,
+      restarted: boolean,
+      restartMsg: string | null
+    ): string => {
+      const parts = [`已切换至「${name}」`];
+      if (wb) parts.push(`已回写旧号「${wb}」最新 token`);
+      if (threads > 0) parts.push(`统一 ${threads} 条历史会话`);
+      if (restarted) {
+        parts.push("已自动重启 Codex Desktop");
+      } else if (restartMsg) {
+        parts.push(restartMsg);
+      } else if (running) {
+        parts.push("若 Codex Desktop 已打开，点右上角「重启 Codex」即可立即加载新号");
+      }
+      return parts.join("；");
+    },
+    autoRestartSettingSaved: (on: boolean): string =>
+      on ? "已开启：切号后自动重启 Codex Desktop" : "已关闭切号后自动重启 Codex Desktop",
+    capturedMsg: (name: string, email: string | null) =>
+      `已加密保存 Codex 账号「${name}」${email ? `（${email}）` : ""}`,
+    loggedInMsg: (name: string, email: string | null) =>
+      `官方授权登录成功，已入库「${name}」${email ? `（${email}）` : ""}`,
+    savedApiMsg: (name: string) => `已保存 API 中转站「${name}」`,
+    updatedMsg: (name: string) => `已更新「${name}」`,
+    deletedMsg: (name: string) => `已删除「${name}」及其加密快照`,
+    unifySettingSaved: (on: boolean): string =>
+      on ? "已开启：切号时自动统一历史会话可见性" : "已关闭切号时自动统一历史会话",
   },
   enhancements: {
     loading: "正在加载增强注入配置...",
@@ -583,7 +715,7 @@ const en: Messages = {
     noHistory: "No matching records.",
     columns: { time: "Time", result: "Result", project: "Project", review: "Activity", duration: "Duration" },
     kind: { plan: "Plan", diff: "Diff", followup: "Follow-up", execution: "Implementation" },
-    category: { APPROVE: "Approved", WARN: "Warning", BLOCK: "Issues found", FAILED: "Failed", CANCELLED: "Cancelled", EXECUTED: "Implemented", OTHER: "Other" },
+    category: { RUNNING: "Running", APPROVE: "Approved", WARN: "Warning", BLOCK: "Issues found", FAILED: "Failed", CANCELLED: "Cancelled", EXECUTED: "Implemented", OTHER: "Other" },
     errors: {
       unknown: "The operation failed.",
       homeUnavailable: "Could not find the user home directory.",
@@ -711,6 +843,8 @@ const en: Messages = {
     priceCacheWrite: "Cache Write",
   },
   accounts: {
+    tabAgy: "Antigravity",
+    tabCodex: "Codex",
     title: "Local Account Switcher (Offline Vault)",
     desc: "Local Windows DPAPI encrypted credential snapshots; writes back the latest token before switching and always launches the official client",
     currentLoginTitle:
@@ -779,6 +913,136 @@ const en: Messages = {
     deleteDescSuffix: "). This action cannot be undone.",
     confirmOverwriteBtn: "Confirm Overwrite",
     confirmDeleteBtn: "Confirm Delete",
+  },
+  codexAccounts: {
+    title: "Codex Lightweight Switcher (Keep History)",
+    desc: "DPAPI-encrypted vault for official OAuth & API relays; writes back latest token before switching, unifies thread visibility, and edits config.toml losslessly",
+    liveOfficial: (email: string | null, plan: string | null) =>
+      `Official OAuth${email ? ` · ${email}` : ""}${plan ? ` (${plan.toUpperCase()})` : ""}`,
+    liveApi: (url: string | null, model: string | null) =>
+      `API Relay${url ? ` · ${url}` : ""}${model ? ` · ${model}` : ""}`,
+    liveNone: "No ~/.codex/auth.json detected",
+    unifySwitchLabel: "Unify history visibility on switch",
+    unifySwitchHint: "Enabled by default: aligns model_provider & clears account scoping in state_5.sqlite so all chats stay visible across accounts (auto-backed up first)",
+    autoRestartLabel: "Auto-restart Codex after switch",
+    autoRestartHint: "Enabled by default: gracefully closes Codex Desktop before writing auth/config, then relaunches official Codex automatically",
+    unifyNowBtn: "Unify History Now",
+    addAccountBtn: "Add Account",
+    addModalTitle: "Add Codex Account",
+    settingsBtn: "Settings",
+    filterAll: "All",
+    filterOauth: "Official OAuth",
+    filterApi: "API Relay",
+    activeCurrentBtn: "Active",
+    unifyDone: (threads: number, sessions: number) =>
+      threads > 0
+        ? `Unified ${threads} threads (${sessions} session headers synced)`
+        : "All history threads are already unified",
+    importCcBtn: "Import cc-switch",
+    importingCcBtn: "Importing...",
+    importCcDone: (oauth: number, updatedOauth: number, api: number, skipped: number): string => {
+      const parts: string[] = [];
+      if (oauth > 0 || api > 0) parts.push(`added ${oauth} OAuth + ${api} API profiles`);
+      if (updatedOauth > 0) parts.push(`refreshed ${updatedOauth} OAuth vault(s)`);
+      if (parts.length === 0) parts.push("all profiles already up to date");
+      if (skipped > 0) parts.push(`${skipped} unchanged skipped`);
+      return `cc-switch import: ${parts.join(", ")}`;
+    },
+    restartCodexBtn: "Restart Codex",
+    restartingCodexBtn: "Restarting...",
+    checkQuotaBtn: "Quota",
+    checkingQuotaBtn: "Checking...",
+    checkAllQuotasBtn: "Check All Quotas",
+    checkingAllQuotasBtn: "Checking...",
+    quotaPrimaryLabel: "5h Limit",
+    quotaSecondaryLabel: "7d Weekly",
+    quotaRemaining: (pct: number): string => `${pct}% left`,
+    quotaLimitReached: "Limit Reached",
+    quotaCreditsUnlimited: "Unlimited Credits",
+    quotaCreditsBalance: (bal: string): string => `Credits ${bal}`,
+    quotaResetDone: "Window reset (refresh)",
+    quotaResetIn: (dur: string, at: string): string => `Resets in ${dur} (${at})`,
+    quotaUpdatedAt: (time: string): string => `Updated ${time}`,
+    quotaSingleOk: (name: string): string => `Refreshed official quota for "${name}"`,
+    quotaBatchDone: (ok: number, fail: number): string =>
+      fail > 0
+        ? `Quota check finished: ${ok} succeeded, ${fail} failed`
+        : `Refreshed quotas for all ${ok} official accounts`,
+    warmupBtnTitle: "Start 5h timer (sends a minimal ephemeral message in an isolated temp dir without switching active account)",
+    warmingUpTitle: "Waking up 5h timer in isolated temp dir...",
+    warmupDoneMsg: (name: string): string =>
+      `Started 5h quota timer for "${name}" and refreshed quota (active account unchanged)`,
+    quotaUnstartedHint: " (timer locks after first message)",
+    codexRunningBadge: "Codex Running",
+    codexStoppedBadge: "Codex Stopped",
+    addOauthTab: "Official OAuth",
+    addApiTab: "API Relay",
+    oauthNamePlaceholder: "Name (optional, defaults to email prefix)",
+    oauthNotePlaceholder: "Note (optional, e.g. Main Plus / Backup Pro)",
+    captureCurrentBtn: "Capture Current Login",
+    officialLoginBtn: "Official Browser Login",
+    loggingInBtn: "Waiting for Login...",
+    officialLoginHint: "Backs up current auth first, then runs official codex.exe login in browser and encrypts credentials into vault",
+    apiNamePlaceholder: "Relay name (e.g. Custom GPT)",
+    apiUrlPlaceholder: "Base URL (e.g. https://api.example.com/v1)",
+    apiKeyPlaceholder: "API Key (encrypted via DPAPI)",
+    apiKeyEditPlaceholder: "Leave empty to keep saved API Key",
+    apiModelPlaceholder: "Default model (optional)",
+    apiEffortPlaceholder: "Reasoning effort (optional)",
+    apiNotePlaceholder: "Note (optional)",
+    requiresAuthLabel: "requires_openai_auth = true",
+    disableStorageLabel: "disable_response_storage = true",
+    addApiBtn: "Save API Profile",
+    emptyList: 'No Codex profiles yet. Use "Import cc-switch", "Capture Current Login", or add an API relay above.',
+    kindOauthBadge: "Official OAuth",
+    kindApiBadge: "API Relay",
+    activeBadge: "Active",
+    vaultReadyBadge: "Vault Ready",
+    vaultEmptyBadge: "No Vault",
+    switchBtn: "Switch",
+    switchAndRestartBtn: "Switch & Restart",
+    switchingBtn: "Switching...",
+    recaptureBtn: "Update Vault",
+    recaptureTitle: "Update this OAuth profile with current ~/.codex/auth.json",
+    editBtn: "Edit",
+    saveBtn: "Save",
+    cancelBtn: "Cancel",
+    deleteBtnTitle: "Delete this Codex profile and its encrypted vault",
+    confirmDeleteTitle: (name: string) => `Delete Codex profile "${name}"?`,
+    confirmDeleteDesc: (name: string) =>
+      `This deletes the local DPAPI vault for "${name}". Your ~/.codex chat history will NOT be deleted.`,
+    confirmDeleteBtn: "Confirm Delete",
+    switchedMsg: (
+      name: string,
+      wb: string | null,
+      threads: number,
+      running: boolean,
+      restarted: boolean,
+      restartMsg: string | null
+    ): string => {
+      const parts = [`Switched to "${name}"`];
+      if (wb) parts.push(`wrote back latest token for "${wb}"`);
+      if (threads > 0) parts.push(`unified ${threads} threads`);
+      if (restarted) {
+        parts.push("restarted Codex Desktop");
+      } else if (restartMsg) {
+        parts.push(restartMsg);
+      } else if (running) {
+        parts.push('click "Restart Codex" if Codex Desktop is open');
+      }
+      return parts.join("; ");
+    },
+    autoRestartSettingSaved: (on: boolean): string =>
+      on ? "Enabled auto-restart Codex Desktop on switch" : "Disabled auto-restart Codex Desktop on switch",
+    capturedMsg: (name: string, email: string | null) =>
+      `Saved Codex account "${name}"${email ? ` (${email})` : ""}`,
+    loggedInMsg: (name: string, email: string | null) =>
+      `Official sign-in succeeded and saved "${name}"${email ? ` (${email})` : ""}`,
+    savedApiMsg: (name: string) => `Saved API relay "${name}"`,
+    updatedMsg: (name: string) => `Updated "${name}"`,
+    deletedMsg: (name: string) => `Deleted "${name}" and its encrypted vault`,
+    unifySettingSaved: (on: boolean): string =>
+      on ? "Enabled auto history unification on switch" : "Disabled auto history unification on switch",
   },
   enhancements: {
     loading: "Loading enhancement settings...",

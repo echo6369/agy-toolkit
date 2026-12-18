@@ -482,3 +482,70 @@ fn config_validates_reuse_thread_and_ephemeral_threads_values() {
     assert!(!cleared.config.values.contains_key("reuseThread"));
     assert!(!cleared.config.values.contains_key("ephemeralThreads"));
 }
+
+#[test]
+fn history_includes_running_active_executions_and_deduplicates_completed() {
+    let dir = TempDir::new();
+    let history = dir.path().join("history.jsonl");
+    let active_dir = dir.path().join("active-executions");
+    fs::create_dir(&active_dir).unwrap();
+
+    fs::write(
+        &history,
+        concat!(
+            "{\"timestamp\":\"2026-12-18T02:00:00Z\",\"jobId\":\"exec_done\",\"cwd\":\"D:\\\\repo-a\",\"status\":\"completed\",\"kind\":\"execution\"}\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. 仍在运行的任务（使用当前测试进程 PID 保证存活）
+    let alive_pid = std::process::id();
+    fs::write(
+        active_dir.join("exec_live.json"),
+        json!({
+            "jobId": "exec_live",
+            "cwd": "D:\\repo-b",
+            "status": "running",
+            "finishedAt": null,
+            "pid": alive_pid
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 2. 已写入 history.jsonl 的同 jobId 应自动去重
+    fs::write(
+        active_dir.join("exec_done.json"),
+        json!({
+            "jobId": "exec_done",
+            "cwd": "D:\\repo-a",
+            "status": "running",
+            "finishedAt": null,
+            "pid": alive_pid
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 3. 进程不存在的僵尸文件（PID 0）应忽略
+    fs::write(
+        active_dir.join("exec_stale.json"),
+        json!({
+            "jobId": "exec_stale",
+            "cwd": "D:\\repo-c",
+            "status": "running",
+            "finishedAt": null,
+            "pid": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let snap = scan_history(&history, None, None).unwrap();
+    assert_eq!(snap.total, 2);
+    assert_eq!(snap.counts.get(&Category::Running), Some(&1));
+    assert_eq!(snap.counts.get(&Category::Executed), Some(&1));
+    assert_eq!(snap.entries.len(), 2);
+    assert_eq!(snap.entries[0].category, Category::Running);
+    assert_eq!(snap.entries[0].entry.job_id, "exec_live");
+    assert_eq!(snap.entries[1].category, Category::Executed);
+    assert_eq!(snap.entries[1].entry.job_id, "exec_done");
+}

@@ -1,5 +1,6 @@
 mod accounts;
 mod cdp;
+mod codex_accounts;
 mod codex_review;
 mod file_opener;
 mod models;
@@ -10,8 +11,9 @@ mod usage;
 mod watchdog_monitor;
 
 use models::{
-    AccountProfile, AppStateData, DetectedOpenApp, EnhancementConfig, ModelPrice, ProxyDiagnostic,
-    SystemStatus, UsageDashboard,
+    AccountProfile, AppStateData, CcSwitchImportResult, CodexAccountProfile,
+    CodexHistoryUnifyResult, CodexLiveStatus, CodexSwitchResult, DetectedOpenApp,
+    EnhancementConfig, ModelPrice, ProxyDiagnostic, SystemStatus, UsageDashboard,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,6 +218,242 @@ fn delete_account(state: State<ToolkitState>, id: String) -> Result<(), String> 
     accounts::delete_vault_file(&id);
     storage::save_state(&data)?;
     Ok(())
+}
+
+// ==================== Codex 轻量账号切换命令 ====================
+
+#[tauri::command]
+async fn get_codex_accounts(
+    state: State<'_, ToolkitState>,
+) -> Result<Vec<CodexAccountProfile>, String> {
+    let mut snapshot = {
+        let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
+        data.clone()
+    };
+    let (accounts, matched_active) = tauri::async_runtime::spawn_blocking(move || {
+        codex_accounts::refresh_codex_vault_flags(&mut snapshot);
+        (snapshot.codex_accounts, snapshot.codex_active_account_id)
+    })
+    .await
+    .map_err(|e| format!("读取 Codex 账号列表失败: {e}"))?;
+
+    if let Ok(mut data) = state.data.lock() {
+        if data.codex_active_account_id != matched_active {
+            data.codex_active_account_id = matched_active;
+            let _ = storage::save_state(&data);
+        }
+    }
+    Ok(accounts)
+}
+
+#[tauri::command]
+async fn get_codex_live_status(state: State<'_, ToolkitState>) -> Result<CodexLiveStatus, String> {
+    let snapshot = {
+        let data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
+        data.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || codex_accounts::get_live_status(&snapshot))
+        .await
+        .map_err(|e| format!("读取 Codex 实时状态失败: {e}"))
+}
+
+#[tauri::command]
+fn set_codex_unify_history_on_switch(
+    state: State<ToolkitState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
+    data.codex_unify_history_on_switch = enabled;
+    storage::save_state(&data)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn set_codex_auto_restart_on_switch(
+    state: State<ToolkitState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
+    data.codex_auto_restart_on_switch = enabled;
+    storage::save_state(&data)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn capture_current_codex_account(
+    app: tauri::AppHandle,
+    name: Option<String>,
+    note: String,
+    color: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::capture_current_as_account(&state.data, name, note, color)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn recapture_codex_oauth_account(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::recapture_oauth_account(&state.data, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn login_new_codex_oauth_account(
+    app: tauri::AppHandle,
+    name: Option<String>,
+    note: String,
+    color: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::login_new_oauth_account(&state.data, name, note, color)
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_codex_api_account(
+    app: tauri::AppHandle,
+    id: Option<String>,
+    name: String,
+    base_url: String,
+    api_key: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    requires_openai_auth: bool,
+    disable_response_storage: Option<bool>,
+    note: String,
+    color: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::save_api_account(
+            &state.data,
+            id,
+            name,
+            base_url,
+            api_key,
+            model,
+            reasoning_effort,
+            requires_openai_auth,
+            disable_response_storage,
+            note,
+            color,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_codex_account(
+    app: tauri::AppHandle,
+    id: String,
+    name: String,
+    note: String,
+    color: String,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    requires_openai_auth: Option<bool>,
+    disable_response_storage: Option<bool>,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::update_account_meta(
+            &state.data,
+            &id,
+            name,
+            note,
+            color,
+            model,
+            reasoning_effort,
+            base_url,
+            api_key,
+            requires_openai_auth,
+            disable_response_storage,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn switch_codex_account(
+    app: tauri::AppHandle,
+    id: String,
+    unify_history: Option<bool>,
+    auto_restart: Option<bool>,
+) -> Result<CodexSwitchResult, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::switch_to_account(&state.data, &id, unify_history, auto_restart)
+    })
+    .await
+}
+
+#[tauri::command]
+fn delete_codex_account(state: State<ToolkitState>, id: String) -> Result<(), String> {
+    let mut data = state.data.lock().map_err(|_| "状态锁异常".to_string())?;
+    data.codex_accounts.retain(|a| a.id != id);
+    if data.codex_active_account_id.as_deref() == Some(id.as_str()) {
+        data.codex_active_account_id = None;
+    }
+    codex_accounts::delete_vault_file(&id);
+    storage::save_state(&data)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn unify_codex_history_now(app: tauri::AppHandle) -> Result<CodexHistoryUnifyResult, String> {
+    run_account_operation(app, |_| codex_accounts::unify_codex_history()).await
+}
+
+#[tauri::command]
+async fn import_codex_from_cc_switch(
+    app: tauri::AppHandle,
+) -> Result<CcSwitchImportResult, String> {
+    run_account_operation(app, |state| codex_accounts::import_from_cc_switch(&state.data)).await
+}
+
+#[tauri::command]
+async fn restart_codex_desktop(app: tauri::AppHandle) -> Result<String, String> {
+    run_account_operation(app, |_| codex_accounts::restart_codex_desktop()).await
+}
+
+#[tauri::command]
+async fn fetch_codex_account_quota(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::fetch_account_quota(&state.data, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fetch_all_codex_quotas(
+    app: tauri::AppHandle,
+) -> Result<Vec<CodexAccountProfile>, String> {
+    run_account_operation(app, |state| {
+        codex_accounts::fetch_all_oauth_quotas(&state.data)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn warmup_codex_account(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<CodexAccountProfile, String> {
+    run_account_operation(app, move |state| {
+        codex_accounts::warmup_oauth_account(&state.data, &id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -782,6 +1020,23 @@ pub fn run() {
             capture_account_credential,
             switch_account,
             delete_account,
+            get_codex_accounts,
+            get_codex_live_status,
+            set_codex_unify_history_on_switch,
+            set_codex_auto_restart_on_switch,
+            capture_current_codex_account,
+            recapture_codex_oauth_account,
+            login_new_codex_oauth_account,
+            save_codex_api_account,
+            update_codex_account,
+            switch_codex_account,
+            delete_codex_account,
+            unify_codex_history_now,
+            import_codex_from_cc_switch,
+            restart_codex_desktop,
+            fetch_codex_account_quota,
+            fetch_all_codex_quotas,
+            warmup_codex_account,
             get_usage_dashboard,
             get_model_prices,
             save_model_prices,

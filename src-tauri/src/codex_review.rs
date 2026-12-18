@@ -480,6 +480,7 @@ fn write_config(dir: &Path, change: ConfigChange) -> ReviewResult<ConfigWrite> {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum Category {
+    Running,
     Approve,
     Warn,
     Block,
@@ -535,6 +536,7 @@ struct HistoryEntry {
 impl HistoryEntry {
     fn category(&self) -> Category {
         match (self.status.as_str(), self.verdict.as_deref()) {
+            ("running", _) => Category::Running,
             ("failed", _) => Category::Failed,
             ("cancelled", _) => Category::Cancelled,
             ("completed", _) if self.kind.as_deref() == Some("execution") => Category::Executed,
@@ -544,6 +546,137 @@ impl HistoryEntry {
             _ => Category::Other,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveExecutionFile {
+    job_id: String,
+    cwd: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    finished_at: Option<Value>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut exit_code: u32 = 0;
+            let alive = GetExitCodeProcess(handle, &mut exit_code).is_ok()
+                && exit_code == STILL_ACTIVE.0 as u32;
+            let _ = CloseHandle(handle);
+            alive
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn load_active_execution_entries(
+    state_root: &Path,
+    seen_job_ids: &std::collections::HashSet<String>,
+) -> Vec<HistoryEntry> {
+    let active_dir = state_root.join("active-executions");
+    let Ok(read_dir) = fs::read_dir(&active_dir) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(i64, HistoryEntry)> = Vec::new();
+    let now = chrono::Utc::now();
+
+    for dir_entry in read_dir.flatten() {
+        let path = dir_entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(active) = serde_json::from_slice::<ActiveExecutionFile>(&bytes) else {
+            continue;
+        };
+        if active.job_id.trim().is_empty()
+            || !active.status.eq_ignore_ascii_case("running")
+            || active.finished_at.as_ref().is_some_and(|v| !v.is_null())
+            || seen_job_ids.contains(&active.job_id)
+        {
+            continue;
+        }
+        if let Some(pid) = active.pid {
+            if !is_pid_alive(pid) {
+                continue;
+            }
+        }
+
+        let meta_ts = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+            .map(chrono::DateTime::<chrono::Utc>::from);
+
+        let started_dt = active
+            .started_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .or(meta_ts)
+            .unwrap_or(now);
+
+        let duration_ms = (now - started_dt).num_milliseconds().max(0) as u64;
+        let sort_ts = started_dt.timestamp_millis();
+
+        rows.push((
+            sort_ts,
+            HistoryEntry {
+                timestamp: started_dt.to_rfc3339(),
+                job_id: active.job_id,
+                cwd: active.cwd,
+                status: "running".to_string(),
+                kind: Some("execution".to_string()),
+                mode: active.mode,
+                thread_id: active.thread_id,
+                model: active.model,
+                verdict: None,
+                findings_count: None,
+                duration_ms: Some(duration_ms),
+                summary: active
+                    .summary
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Some("Codex 协同任务正在后台执行中…".to_string())),
+                error: None,
+                usage: None,
+            },
+        ));
+    }
+
+    // 较早启动的先 push_front，确保最新启动的运行中任务排在最顶部
+    rows.sort_by_key(|(ts, _)| *ts);
+    rows.into_iter().map(|(_, entry)| entry).collect()
 }
 
 #[derive(Serialize)]
@@ -603,79 +736,113 @@ fn scan_history(
 ) -> ReviewResult<HistorySnapshot> {
     let io_error = |err| ReviewDiagnostic::detail("historyRead", err);
     let mut result = HistorySnapshot::default();
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(result),
-        Err(err) => return Err(io_error(err)),
-    };
-    let length = file.metadata().map_err(io_error)?.len();
-    let offset = length.saturating_sub(HISTORY_SCAN_LIMIT);
-    result.truncated = offset > 0;
-    let mut skip_partial = false;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset - 1)).map_err(io_error)?;
-        let mut previous = [0];
-        file.read_exact(&mut previous).map_err(io_error)?;
-        skip_partial = previous[0] != b'\n';
-    }
-    let mut reader = BufReader::new(file.take(length - offset));
-    let mut line = Vec::new();
-    let mut oversized = false;
     let mut projects = BTreeMap::new();
-    loop {
-        let available = reader.fill_buf().map_err(io_error)?;
-        if available.is_empty() {
-            break;
-        }
-        let newline = available.iter().position(|&byte| byte == b'\n');
-        let len = newline.unwrap_or(available.len());
-        if !skip_partial && !oversized {
-            if line.len() + len <= HISTORY_LINE_LIMIT {
-                line.extend_from_slice(&available[..len]);
-            } else {
-                oversized = true;
+    let mut seen_job_ids = std::collections::HashSet::new();
+
+    match File::open(path) {
+        Ok(mut file) => {
+            let length = file.metadata().map_err(io_error)?.len();
+            let offset = length.saturating_sub(HISTORY_SCAN_LIMIT);
+            result.truncated = offset > 0;
+            let mut skip_partial = false;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset - 1)).map_err(io_error)?;
+                let mut previous = [0];
+                file.read_exact(&mut previous).map_err(io_error)?;
+                skip_partial = previous[0] != b'\n';
             }
-        }
-        reader.consume(len + usize::from(newline.is_some()));
-        if newline.is_none() {
-            continue;
-        }
-        if !skip_partial {
-            if oversized {
-                result.invalid_lines += 1;
-            } else if !line.iter().all(u8::is_ascii_whitespace) {
-                match serde_json::from_slice::<HistoryEntry>(&line) {
-                    Ok(entry) => {
-                        let key = project_key(&entry.cwd);
-                        if projects.contains_key(&key) || projects.len() < HISTORY_PROJECT_LIMIT {
-                            projects.insert(key.clone(), entry.cwd.clone());
-                        } else {
-                            result.projects_truncated = true;
-                        }
-                        if project.is_none_or(|project| project == key) {
-                            let kind = entry.category();
-                            result.total += 1;
-                            *result.counts.entry(kind).or_default() += 1;
-                            if category.is_none_or(|category| category == kind) {
-                                result.matches += 1;
-                                if result.entries.len() == HISTORY_ENTRY_LIMIT {
-                                    result.entries.pop_back();
+            let mut reader = BufReader::new(file.take(length - offset));
+            let mut line = Vec::new();
+            let mut oversized = false;
+            loop {
+                let available = reader.fill_buf().map_err(io_error)?;
+                if available.is_empty() {
+                    break;
+                }
+                let newline = available.iter().position(|&byte| byte == b'\n');
+                let len = newline.unwrap_or(available.len());
+                if !skip_partial && !oversized {
+                    if line.len() + len <= HISTORY_LINE_LIMIT {
+                        line.extend_from_slice(&available[..len]);
+                    } else {
+                        oversized = true;
+                    }
+                }
+                reader.consume(len + usize::from(newline.is_some()));
+                if newline.is_none() {
+                    continue;
+                }
+                if !skip_partial {
+                    if oversized {
+                        result.invalid_lines += 1;
+                    } else if !line.iter().all(u8::is_ascii_whitespace) {
+                        match serde_json::from_slice::<HistoryEntry>(&line) {
+                            Ok(entry) => {
+                                seen_job_ids.insert(entry.job_id.clone());
+                                let key = project_key(&entry.cwd);
+                                if projects.contains_key(&key)
+                                    || projects.len() < HISTORY_PROJECT_LIMIT
+                                {
+                                    projects.insert(key.clone(), entry.cwd.clone());
+                                } else {
+                                    result.projects_truncated = true;
                                 }
-                                result.entries.push_front(HistoryRow {
-                                    category: kind,
-                                    entry,
-                                });
+                                if project.is_none_or(|project| project == key) {
+                                    let kind = entry.category();
+                                    result.total += 1;
+                                    *result.counts.entry(kind).or_default() += 1;
+                                    if category.is_none_or(|category| category == kind) {
+                                        result.matches += 1;
+                                        if result.entries.len() == HISTORY_ENTRY_LIMIT {
+                                            result.entries.pop_back();
+                                        }
+                                        result.entries.push_front(HistoryRow {
+                                            category: kind,
+                                            entry,
+                                        });
+                                    }
+                                }
                             }
+                            Err(_) => result.invalid_lines += 1,
                         }
                     }
-                    Err(_) => result.invalid_lines += 1,
+                }
+                line.clear();
+                skip_partial = false;
+                oversized = false;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_error(err)),
+    }
+
+    // 合并同级 active-executions/*.json 中仍在运行的协同任务，置顶展示
+    if let Some(state_root) = path.parent() {
+        for entry in load_active_execution_entries(state_root, &seen_job_ids) {
+            let key = project_key(&entry.cwd);
+            if projects.contains_key(&key) || projects.len() < HISTORY_PROJECT_LIMIT {
+                projects.insert(key.clone(), entry.cwd.clone());
+            } else {
+                result.projects_truncated = true;
+            }
+            if project.is_none_or(|project| project == key) {
+                let kind = entry.category();
+                result.total += 1;
+                *result.counts.entry(kind).or_default() += 1;
+                if category.is_none_or(|category| category == kind) {
+                    result.matches += 1;
+                    if result.entries.len() == HISTORY_ENTRY_LIMIT {
+                        result.entries.pop_back();
+                    }
+                    result.entries.push_front(HistoryRow {
+                        category: kind,
+                        entry,
+                    });
                 }
             }
         }
-        line.clear();
-        skip_partial = false;
-        oversized = false;
     }
+
     result.projects = projects
         .into_iter()
         .map(|(key, path)| HistoryProject { key, path })

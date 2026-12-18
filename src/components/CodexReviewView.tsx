@@ -19,9 +19,9 @@ type SaveChange = Extract<CodexConfigChange, { action: "save" }>;
 
 const EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const MODES = ["structured", "adversarial", "native"] as const;
-const CATEGORIES: CodexCategory[] = ["APPROVE", "WARN", "BLOCK", "EXECUTED", "FAILED", "CANCELLED", "OTHER"];
+const CATEGORIES: CodexCategory[] = ["RUNNING", "APPROVE", "WARN", "BLOCK", "EXECUTED", "FAILED", "CANCELLED", "OTHER"];
 const BADGE: Record<CodexCategory, string> = {
-  APPROVE: "pill-green", WARN: "pill-amber", BLOCK: "pill-red",
+  RUNNING: "pill-blue", APPROVE: "pill-green", WARN: "pill-amber", BLOCK: "pill-red",
   FAILED: "pill-red", CANCELLED: "pill-gray", EXECUTED: "pill-blue", OTHER: "pill-gray",
 };
 

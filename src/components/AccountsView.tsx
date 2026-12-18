@@ -14,6 +14,7 @@ import {
 import { api } from "../api";
 import { useI18n, type Messages } from "../i18n";
 import type { AccountProfile } from "../types";
+import { CodexAccountsPanel } from "./CodexAccountsPanel";
 
 const PRESET_COLORS = [
   "#38bdf8",
@@ -54,6 +55,7 @@ export function AccountsView({
   notify: (msg: string, isError?: boolean) => void;
 }) {
   const { t } = useI18n();
+  const [accountPlatform, setAccountPlatform] = useState<"agy" | "codex">("agy");
   const [accounts, setAccounts] = useState<AccountProfile[]>([]);
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
@@ -259,20 +261,45 @@ export function AccountsView({
     <>
       <div className="page-header">
         <div>
-          <div className="page-title">{t.accounts.title}</div>
-          <div className="page-desc">{t.accounts.desc}</div>
+          <div className="page-title">
+            {accountPlatform === "agy" ? t.accounts.title : t.codexAccounts.title}
+          </div>
+          <div className="page-desc">
+            {accountPlatform === "agy" ? t.accounts.desc : t.codexAccounts.desc}
+          </div>
         </div>
-        {currentEmail && (
-          <span
-            className="pill pill-blue mono"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}
-            title={t.accounts.currentLoginTitle}
-          >
-            <Mail size={13} /> {t.accounts.currentLoginPrefix}
-            {currentEmail}
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          {accountPlatform === "agy" && currentEmail && (
+            <span
+              className="pill pill-blue mono"
+              style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}
+              title={t.accounts.currentLoginTitle}
+            >
+              <Mail size={13} /> {t.accounts.currentLoginPrefix}
+              {currentEmail}
+            </span>
+          )}
+          <div className="account-subtabs" style={{ marginBottom: 0 }}>
+            <button
+              className={`account-subtab ${accountPlatform === "agy" ? "active" : ""}`}
+              onClick={() => setAccountPlatform("agy")}
+            >
+              {t.accounts.tabAgy}
+            </button>
+            <button
+              className={`account-subtab ${accountPlatform === "codex" ? "active" : ""}`}
+              onClick={() => setAccountPlatform("codex")}
+            >
+              {t.accounts.tabCodex}
+            </button>
+          </div>
+        </div>
       </div>
+
+      {accountPlatform === "codex" ? (
+        <CodexAccountsPanel notify={notify} />
+      ) : (
+        <>
 
       {/* 新增账号卡片 */}
       <div className="card">
@@ -763,6 +790,8 @@ export function AccountsView({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </>
   );
